@@ -4,7 +4,7 @@ from argparse import BooleanOptionalAction
 from dataclasses import asdict
 from pathlib import Path
 
-from licketyfit_fast.runners import command_line, parse_run, wcte_yield_flags
+from licketyfit_fast.runners import command_line, parse_run, wcte_efficiency_flag, wcte_yield_flags
 from licketyfit_fast.runtime_wcte.options import FitOptions, Processes
 
 # Track hypothesis.
@@ -29,6 +29,7 @@ RETURN_MCS_COEFFICIENTS = False  # Save the fitted bends in both transverse plan
 # Additional fit settings.
 COSMIC = False  # Compare internal and boundary starts and allow light from crossed mPMTs.
 ABSOLUTE_YIELD = False  # True uses the simulation's absolute-light calibration.
+ENABLE_MPMT_EFFICIENCY = False  # Apply the bundled relative efficiency curves by mPMT slot.
 LIKELIHOOD_MODE = "charge_time"  # charge_time, charge_only, or timing_only
 FIXED_PARAMETERS = {}  # E.g. {"direction": [0, 0, 1]}.
 
@@ -58,6 +59,7 @@ def main():
         return_mcs_coefficients=RETURN_MCS_COEFFICIENTS
     )
     wcte_yield_flags(parser, no_yield=not ABSOLUTE_YIELD)
+    wcte_efficiency_flag(parser, default=ENABLE_MPMT_EFFICIENCY)
     parser.add_argument(
         "--cds", action=BooleanOptionalAction, default=CDS, help="Match WCSim: --cds uses 97 modules, --no-cds uses 106"
     )

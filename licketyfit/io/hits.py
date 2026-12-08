@@ -9,6 +9,18 @@ from pathlib import Path
 
 import numpy as np
 
+WCTE_PROMPT_HALF_WIDTH_NS = 20.0
+
+def wcte_prompt_bounds(times, *, peak_search_ns=(0.0, 100.0)):
+    """Find the modal 1 ns bin and use its leading edge as the prompt peak."""
+    start, stop = peak_search_ns
+    bins = np.append(np.arange(start, stop, 1.0), stop)
+    counts, edges = np.histogram(times, bins=bins)
+    if not np.any(counts):
+        raise ValueError("No digit in the primary prompt search window")
+    peak = float(edges[counts.argmax()])
+    return peak - WCTE_PROMPT_HALF_WIDTH_NS, peak + WCTE_PROMPT_HALF_WIDTH_NS
+
 @dataclass(frozen=True)
 class DigitizedHits:
     """One event's digits in acquisition order; a PMT can occur more than once."""
@@ -29,28 +41,26 @@ class DigitizedHits:
 
 @dataclass(frozen=True)
 class PromptSelection:
-    """Primary-prompt timing gate, with an optional detector transit allowance.
+    """Primary-prompt timing gate for WCTE or IWCD simulation.
 
-    The seed-finding histogram is fixed at 1 ns bins over [0, 100] ns. WCTE retains the five-bin upper margin. IWCD adds
-    the detector diagonal light transit time before that margin. Both bounds are strict, as in the supplied fitter. This
-    suppresses delayed Michel-electron and capture light; it does not inspect ancestry or guarantee removal of every
-    such photon.
+    Both look for the peak in 1 ns bins over [0, 100] ns. WCTE uses a symmetric
+    20 ns margin. IWCD starts at zero and adds light transit and a 5 ns margin
+    to the peak.
     """
 
     detector_diagonal_mm: float | None = None
 
     def bounds(self, times):
+        if self.detector_diagonal_mm is None:
+            return wcte_prompt_bounds(times)
         if len(times) == 0:
             return 0.0, 17.0
         counts, edges = np.histogram(times, bins=np.arange(0.0, 101.0, 1.0))
         if not np.any(counts):
             raise ValueError("No digit in the primary prompt search window")
         peak = int(np.argmax(counts))
-        if self.detector_diagonal_mm is None:
-            upper = float(edges[min(peak + 5, len(edges) - 1)])
-        else:
-            transit_ns = float(self.detector_diagonal_mm) / (299.792458 / 1.40)
-            upper = float(edges[peak] + transit_ns + 5.0)
+        transit_ns = float(self.detector_diagonal_mm) / (299.792458 / 1.40)
+        upper = float(edges[peak] + transit_ns + 5.0)
         return 0.0, upper
 
 @dataclass(frozen=True)

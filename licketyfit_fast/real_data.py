@@ -18,6 +18,7 @@ class Preparation:
     adc_per_pe: float = 143.0
     beam_reference_mm: tuple = (0.0, 0.0, -1350.0)
     water_speed_mm_ns: float = 223.0598645833333
+    peak_search_ns: tuple[float, float] = (0.0, 4000.0)
 
     def __post_init__(self):
         if (
@@ -25,6 +26,11 @@ class Preparation:
             or not all(math.isfinite(x) and x > 0 for x in (self.adc_per_pe, self.water_speed_mm_ns))
         ):
             raise ValueError("Invalid real-data ADC scale, beam reference or light speed")
+        if (
+            len(self.peak_search_ns) != 2 or not all(map(math.isfinite, self.peak_search_ns))
+            or self.peak_search_ns[0] >= self.peak_search_ns[1]
+        ):
+            raise ValueError("Real-data peak search requires two increasing finite bounds")
 
 def run2079_directory(destination):
     """Assemble full physics assets plus the frozen run-2079 est geometry/mask."""
@@ -94,18 +100,13 @@ def prepare_event(pmt_id, charge_adc, calibrated_time_ns, layout, *, calibration
     optimizer tie-breaking. Use only with the run-2079 calibration; 143 ADC/PE is not a universal detector constant.
     """
     import numpy as np
-    from licketyfit.io.hits import ChannelMapping, DigitizedHits
+    from licketyfit.io.hits import ChannelMapping, DigitizedHits, wcte_prompt_bounds
 
     event = np.column_stack((pmt_id, charge_adc, calibrated_time_ns))
-    clean = event[np.isfinite(event).all(1)]
-    counts, edges = np.histogram(clean[:, 2], bins=np.arange(0.0, 4001.0, 1.0))
-    if counts.max() <= 0:
-        raise ValueError("No calibrated hit in the real-data prompt search window")
-    peak = float(edges[int(counts.argmax())])
-    lower, upper = max(0.0, peak - 20.0), min(4000.0, peak + 5.0)
     ids = layout.geometry_id
-    keep = ((clean[:, 2] > lower) & (clean[:, 2] < upper) & np.isin(clean[:, 0].astype(int), ids))
-    hit = clean[keep]
+    clean = event[np.isfinite(event).all(1) & np.isin(event[:, 0], ids)]
+    lower, upper = wcte_prompt_bounds(clean[:, 2], peak_search_ns=calibration.peak_search_ns)
+    hit = clean[(clean[:, 2] > lower) & (clean[:, 2] < upper)]
     if not len(hit):
         raise ValueError("No active prompt hit")
     pmt, charge, times = hit[:, 0].astype(int), hit[:, 1] / calibration.adc_per_pe, hit[:, 2]

@@ -124,6 +124,7 @@ def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
     scales = parameter_scales(bends, size)[free]
     best_value, state = initial, start.copy()
     evaluations = 0
+    stop_code = None
     if len(free):
 
         def objective(offsets, unused_gradient):
@@ -139,12 +140,13 @@ def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
         search = nlopt.opt(nlopt.LN_BOBYQA, len(free))
         search.set_initial_step(np.ones(len(free)))
         search.set_xtol_abs(np.full(len(free), 0.02))
-        search.set_maxeval(max(80, 7 * len(free)))
+        search.set_maxeval(0)
         search.set_min_objective(objective)
         try:
             search.optimize(np.zeros(len(free)))
         except nlopt.RoundoffLimited:
             pass
+        stop_code = int(search.last_optimize_result())
 
     optical = prediction_at(evaluator, state, size, required_visible=required_visible)
     estimates = curved_estimates(
@@ -159,7 +161,9 @@ def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
     result = dict(
         estimates=estimates, global_size=size, state=state.tolist(), seed_direction=evaluator.chart.anchor.tolist(),
         posterior_nll=best_value, initial_posterior_nll=initial, charge_nll=q, timing_nll=t,
-        optimizer=dict(method="BOBYQA", objective_evaluations=evaluations),
+        optimizer=dict(
+            method="BOBYQA", objective_evaluations=evaluations, evaluation_limit=None, nlopt_stop_code=stop_code
+        ),
         score_scope=f"{options.likelihood}_likelihood_plus_gaussian_bend_prior", source_model="species_mean_loss",
         fit_options=asdict(options)
     )

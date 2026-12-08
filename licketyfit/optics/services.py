@@ -6,6 +6,7 @@ event-dependent work enters through the muon and observed-PMT support passed to 
 
 from licketyfit import NATIVE_INITIALIZER
 
+from dataclasses import replace
 from pathlib import Path
 import json
 import numpy as np
@@ -78,6 +79,23 @@ class OpticalServices:
             layout.position_mm, layout.inward_normal, np.full(len(layout.position_mm), -1, dtype=np.int16),
             np.ones((1, 2))
         )
+        if profile.wcte_mpmt_efficiency:
+            relative_efficiency_path = data / "detectors/wcte_slot_efficiency.npz"
+            with np.load(relative_efficiency_path, allow_pickle=False) as table:
+                efficiency = np.ascontiguousarray(table["relative_efficiency"], dtype=np.float64)
+                slots = table["slot"]
+            # Both the survey and WCSim layouts encode physical slots in their geometry IDs.
+            module = layout.geometry_id // 100
+            if (
+                slots.dtype.kind not in "iu" or efficiency.ndim != 2 or efficiency.shape[1] < 2
+                or not np.array_equal(slots, np.arange(len(efficiency)))
+                or np.any(module < 0) or np.any(module >= len(efficiency)) or np.any(module > np.iinfo(np.int16).max)
+                or np.any(~np.isfinite(efficiency)) or np.any(efficiency <= 0.0)
+            ):
+                raise ValueError("Invalid WCTE slot-efficiency calibration or PMT slots")
+            self.receivers = replace(
+                self.receivers, module_type=np.ascontiguousarray(module, dtype=np.int16), relative_efficiency=efficiency
+            )
         settings = SpectralSettings()
         qe = profile.quantum_efficiency
         spectral_table = SpectralMomentTable.load(
@@ -128,6 +146,8 @@ class OpticalServices:
             True, profile.aperture_mm, 1000.0, 2.0, float(processes.delta_electrons), 0.0, 100.0, 25.0, 18.0,
             1.384730463 / 299.792458, 0.0, True
         )
+        if profile.wcte_mpmt_efficiency:
+            electron_settings = replace(electron_settings, apply_relative_efficiency=True)
         common = (self.receivers, profile.acceptance)
         self.reference = {}
         for refined, material, absorbed, filename in ((False, self.seed_material, no_absorption, "electron_seed.npz"),
@@ -223,8 +243,9 @@ class OpticalServices:
             1.384730463 / 299.792458, 0.02, True, False, 1.0 - 1.0 / (1.344 * 1.344),
             chromatic_cosine_variance=getattr(self, "primary_band_variance", 0.0)
         )
+        if self.profile.wcte_mpmt_efficiency:
+            settings = replace(settings, apply_relative_efficiency=True)
         if hasattr(self, "near_pupil") and not getattr(self, "detailed_stop_native_receiver", False):
-            from dataclasses import replace
             correction = self.near_pupil.receiving_correction(fixed, position)
             if NATIVE_INITIALIZER:
                 position = np.ascontiguousarray(position + self.near_pupil.offset)

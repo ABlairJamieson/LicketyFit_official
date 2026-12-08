@@ -15,14 +15,15 @@ DATA = Path(__file__).resolve().parents[2] / "data/detectors"
 
 def build(
     *, absolute_yield, cache_directory=None, geometry_file=None, real_data_directory=None,
-    simulation_data_directory=None, options=None
+    simulation_data_directory=None, options=None, mpmt_efficiency=False
 ):
     """Bind WCTE-only receiver geometry, digit preparation, and transport calibration."""
     cache = Path(cache_directory or Path.home() / ".cache/licketyfit-correlated")
     os.environ["LF_RESEARCH_CACHE"] = str(cache)
     profile = replace(
         WCTE_SIMULATION, prompt_charge_selection=True,
-        charge_normalization="global_scale" if absolute_yield else "event_mean", digitizer_integration_window_ns=144.0
+        charge_normalization="global_scale" if absolute_yield else "event_mean", digitizer_integration_window_ns=144.0,
+        wcte_mpmt_efficiency=mpmt_efficiency
     )
     fitter_type = FastWCTE
     hypothesis = {}

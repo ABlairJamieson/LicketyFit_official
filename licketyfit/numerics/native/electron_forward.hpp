@@ -49,6 +49,7 @@ extern "C" int LF_ELECTRON_FUNCTION(
     double aperture_mm, double reference_radius_mm, double distance_power, double yield_scale, double energy_power,
     double reference_energy_mev, double minimum_energy_mev, double intensity, double time_per_mm, double facing_width,
     int segment_gate, int compute_time, const double *acceptance, double *charge, double *mean_time,
+    const int16_t *receiver_slot, const double *slot_efficiency, int slot_efficiency_count,
 #if !LF_CURVED_ELECTRON
     const double *acceptance_table, int acceptance_count, const int32_t *timing_column, int timed_receiver_count,
     int return_sources, const double *source_flight_time, double start_time, double source_time_per_mm,
@@ -106,6 +107,7 @@ extern "C" int LF_ELECTRON_FUNCTION(
     for (int first = 0; first < receiver_count; first += 8) {
         const int width = std::min(8, receiver_count - first);
         ReceiverLanes px = {}, py = {}, pz = {}, nx = {}, ny = {}, nz = {};
+        IndexLanes slot_offset = {};
         for (int k = 0; k < 8; ++k) {
             int i = first + std::min(k, width - 1);
             px[k] = receiver_position[3 * i];
@@ -114,6 +116,7 @@ extern "C" int LF_ELECTRON_FUNCTION(
             nx[k] = receiver_normal[3 * i];
             ny[k] = receiver_normal[3 * i + 1];
             nz[k] = receiver_normal[3 * i + 2];
+            if (slot_efficiency_count) slot_offset[k] = receiver_slot[i] * slot_efficiency_count;
         }
         ReceiverLanes charge_sum = {}, time_sum = {};
         for (int j = 0; j < source_count; ++j) {
@@ -213,6 +216,15 @@ extern "C" int LF_ELECTRON_FUNCTION(
                                    acceptance[4];
             }
 #endif
+            if (slot_efficiency_count >= 2) {
+                const ReceiverLanes f = lane_max(zero, lane_min(one, facing_cosine)) * (slot_efficiency_count - 1);
+                const IndexLanes lower = __builtin_convertvector(
+                    lane_min(broadcast(slot_efficiency_count - 2), _mm512_floor_pd(f)), IndexLanes);
+                const ReceiverLanes fraction = f - __builtin_convertvector(lower, ReceiverLanes);
+                const ReceiverLanes first_efficiency = gather(slot_efficiency, slot_offset + lower);
+                const ReceiverLanes last_efficiency = gather(slot_efficiency, slot_offset + lower + 1);
+                acceptance_value *= first_efficiency + fraction * (last_efficiency - first_efficiency);
+            }
             ReceiverLanes optical_factor;
             if (finite_disk && aperture_mm > 0. && reference_solid_angle > 0.) {
                 ReceiverLanes shape = one - r / _mm512_sqrt_pd(fused_add(r, r, broadcast(aperture_mm * aperture_mm)));

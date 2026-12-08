@@ -103,7 +103,7 @@ class ElectronBackend:
         directory = Path(__file__).resolve().parents[2] / "numerics/native"
         integer, real, address = ctypes.c_int, ctypes.c_double, ctypes.c_void_p
         common = [integer] * 6 + [address] * 14 + [integer] + [real] * 10
-        common += [integer] * 2 + [address] * 3
+        common += [integer] * 2 + [address] * 3 + [address, address, integer]
         self.kernels = {}
         for mode in ("curved", "straight"):
             library_name = "electron_" + mode + ".cpp"
@@ -146,8 +146,16 @@ class ElectronBackend:
         return [np.ascontiguousarray(a, dtype=np.float64) for a in values]
 
     def _call(self, mode, receivers, sources, table, settings, absorption, compute_time, extra=()):
+        efficiency_args = (None, None, 0)
         if settings.apply_relative_efficiency:
-            raise ValueError("Module efficiency is not part of the supported detector profiles")
+            slots = np.ascontiguousarray(receivers.module_type, dtype=np.int16)
+            efficiency = np.ascontiguousarray(receivers.relative_efficiency, dtype=np.float64)
+            if (
+                slots.shape != (len(receivers.position),) or efficiency.ndim != 2 or efficiency.shape[1] < 2
+                or np.any(slots < 0) or np.any(slots >= len(efficiency))
+            ):
+                raise ValueError("Invalid slot-efficiency table for electron-light receivers")
+            efficiency_args = (pointer(slots), pointer(efficiency), efficiency.shape[1])
         if mode == "curved" and not extra:
             extra = (None, None)
         arrays = self._inputs(receivers, sources, table, absorption)
@@ -157,7 +165,7 @@ class ElectronBackend:
             count, len(sources.position), len(table.energy_mev), len(table.cosine), len(absorption.table),
             len(absorption.wavelengths), *map(pointer, arrays), int(settings.finite_disk),
             *map(float, settings.scalars()), int(settings.segment_gate), int(compute_time), pointer(self.acceptance),
-            pointer(charge), pointer(time), *extra
+            pointer(charge), pointer(time), *efficiency_args, *extra
         )
         if status:
             raise RuntimeError(f"Electron integration failed with status {status}")
@@ -211,10 +219,10 @@ class ElectronBackend:
         """
         cells = len(distance_mm)
         if (
-            settings.apply_relative_efficiency or not settings.finite_disk or settings.aperture_mm <= 0
+            not settings.finite_disk or settings.aperture_mm <= 0
             or settings.reference_radius_mm <= 0 or len(acceptance_table) < 2
         ):
-            raise ValueError("Straight electrons require finite-disk receivers without module efficiency")
+            raise ValueError("Straight electrons require finite-disk receivers")
         distance, start, tangent = [
             np.ascontiguousarray(a, dtype=np.float64) for a in (distance_mm, start_mm, direction)
         ]

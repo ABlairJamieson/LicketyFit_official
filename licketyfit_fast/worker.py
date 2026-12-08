@@ -52,6 +52,7 @@ def main():
     parser.add_argument("--uncertainties", action="store_true")
     parser.add_argument("--real-data-directory", type=Path)
     parser.add_argument("--wcte-simulation-directory", type=Path)
+    parser.add_argument("--mpmt-efficiency", action="store_true")
     parser.add_argument("--wcte-options", type=Path)
     parser.add_argument("--iwcd-options", type=Path)
     args = parser.parse_args()
@@ -69,7 +70,8 @@ def main():
         options = None if args.wcte_options is None else FitOptions.from_dict(json.loads(args.wcte_options.read_text()))
         context = WCTEFitter(
             absolute_yield=not args.no_yield, cache_directory=cache, real_data_directory=args.real_data_directory,
-            simulation_data_directory=args.wcte_simulation_directory, options=options, uncertainties=args.uncertainties
+            simulation_data_directory=args.wcte_simulation_directory, options=options, uncertainties=args.uncertainties,
+            mpmt_efficiency=args.mpmt_efficiency
         )
     else:
         from .iwcd import stage_fitter
@@ -138,6 +140,10 @@ def main():
     warmup = indices[:1] if args.stage == "wcte" else indices[:3]
     if args.stage == "increment":
         event_budget = (90, 120)
+    elif args.stage == "wcte" and args.wcte_options is not None:
+        # Configurable fits converge without an evaluation cap. Keep a separate
+        # process watchdog for stalled events.
+        event_budget = (660, 900)
     elif args.real_data_directory:
         event_budget = (120, 180)
     else:

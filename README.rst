@@ -61,8 +61,8 @@ Simulation inputs
 The two WCSim runners take trusted NPZ files with one array per event in each
 field: ``digi_hit_pmt``, ``digi_hit_charge`` (PE) and ``digi_hit_time`` (ns).
 They use WCSim tube IDs and the selected detector's mapping. The IWCD runner
-finds its prompt gate from the measured digits. The WCTE runner preserves the
-qualified WCSim digit window. Select any simulation truth cuts before
+finds its prompt gate from the measured digits. The WCTE runner selects its prompt
+window around the main peak in the input clock. Select any simulation truth cuts before
 launching. Use truth separately to score fits.
 
 The IWCD simulation preset uses a charge-only ML proposal by default. Set
@@ -74,6 +74,13 @@ uses 97 modules (1,843 PMTs), and ``--no-cds`` uses 106 modules (2,014 PMTs).
 WCSim tube numbering changes between the two. Pass ``--wcsim-geofile`` with
 the source geometry export to verify the mapping, including for events whose
 tube numbers fit inside either range. Digit NPZ tube IDs are zero-based here.
+
+Both WCTE runners use a 40 ns hit window centred on the main prompt peak.
+To enable the bundled incidence-angle-dependent mPMT efficiency correction,
+set ``ENABLE_MPMT_EFFICIENCY = True`` in either runner or pass
+``--mpmt-efficiency``. The correction uses physical mPMT slots for both
+real and simulated data. Configurable WCTE fits run BOBYQA to its
+convergence tolerance with no fixed evaluation limit.
 
 WCTE cosmic muons
 -----------------

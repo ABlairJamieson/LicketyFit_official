@@ -36,6 +36,7 @@ class DetectorProfile:
     iwcd_water_raman: bool = False
     processes: Processes = Processes()
     reflection_in_charge: bool = True
+    wcte_mpmt_efficiency: bool = False
 
 IWCD_SIMULATION = DetectorProfile(
     "IWCD", 40.0, IWCD_ACCEPTANCE, ResponseSettings("wcsim_r12199_ski", "iwcd_r12199", gain_pe=1.0044145527814279),

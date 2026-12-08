@@ -3,7 +3,7 @@
 from argparse import BooleanOptionalAction
 from pathlib import Path
 
-from licketyfit_fast.runners import command_line, parse_run
+from licketyfit_fast.runners import command_line, parse_run, wcte_efficiency_flag
 from licketyfit_fast.runtime_wcte.options import FitOptions, Processes
 
 # Run and track hypothesis.
@@ -29,6 +29,7 @@ DATA_FILE = None
 COLLABORATION_ROOT_FILE = None
 USER_EVENT_KEY = ""  # Optional NPZ/pickle key for hit tables.
 CALIBRATION_DIRECTORY = None  # By default use the bundled survey and response for run 2079.
+ENABLE_MPMT_EFFICIENCY = False  # Apply the bundled relative efficiency curves by mPMT slot.
 ANALYSIS_TOOLS_PATH = None  # Optional path to the collaboration DataLoader and BeamSelection.
 
 # Output and execution.
@@ -59,6 +60,7 @@ def main():
     parser.add_argument("--root", default=COLLABORATION_ROOT_FILE, help="Collaboration ROOT path or URI")
     parser.add_argument("--run", type=int, default=RUN)
     parser.add_argument("--calibration-directory", type=Path, default=CALIBRATION_DIRECTORY)
+    wcte_efficiency_flag(parser, default=ENABLE_MPMT_EFFICIENCY)
     parser.add_argument(
         "--root-good-pmts", action=BooleanOptionalAction, default=USE_ROOT_GOOD_PMTS,
         help="Use the ROOT good-PMT list. With --no-root-good-pmts, require the calibration mask to match."

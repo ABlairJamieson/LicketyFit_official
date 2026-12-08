@@ -22,7 +22,8 @@ class DetectorEngine:
     """
     def __init__(
         self, detector="WCTE", *, absolute_yield=True, cache_directory=None, geometry_file=None,
-        real_data_directory=None, search=None, iwcd_options=None, wcte_options=None, wcte_simulation_directory=None
+        real_data_directory=None, search=None, iwcd_options=None, wcte_options=None, wcte_simulation_directory=None,
+        wcte_mpmt_efficiency=False
     ):
         self.search = search
         self.detector = str(detector).upper()
@@ -31,7 +32,7 @@ class DetectorEngine:
         if self.detector == "IWCD":
             from licketyfit.detectors.iwcd.build import build
 
-            if any(
+            if wcte_mpmt_efficiency or any(
                 value is not None
                 for value in (geometry_file, real_data_directory, wcte_options, wcte_simulation_directory)
             ):
@@ -44,7 +45,8 @@ class DetectorEngine:
                 raise ValueError("IWCD detector options require the IWCD detector.")
             self.native = build(
                 **settings, geometry_file=geometry_file, real_data_directory=real_data_directory,
-                simulation_data_directory=wcte_simulation_directory, options=wcte_options
+                simulation_data_directory=wcte_simulation_directory, options=wcte_options,
+                mpmt_efficiency=wcte_mpmt_efficiency
             )
         else:
             raise ValueError("Detector must be IWCD or WCTE.")
@@ -73,7 +75,8 @@ class DetectorEngine:
             raise ValueError(
                 f"Zero-based WCTE tubes outside the selected geometry: {unknown[:8]}. Check CDS and the WCSim geofile."
             )
-        prompt_bounds = (0.0, 30.0) if prompt_bounds is None else prompt_bounds
+        if prompt_bounds is None:
+            prompt_bounds = self.native.prompt.bounds(time_ns)
         lower, upper = map(float, prompt_bounds)
         # Include exact gate endpoints; keep the likelihood's physical bounds.
         selection = np.nextafter(lower, -np.inf), np.nextafter(upper, np.inf)

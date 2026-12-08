@@ -57,6 +57,12 @@ def wcte_yield_flags(parser, *, no_yield=None):
     )
     parser.set_defaults(no_yield=no_yield)
 
+def wcte_efficiency_flag(parser, *, default=False):
+    parser.add_argument(
+        "--mpmt-efficiency", action=argparse.BooleanOptionalAction, default=default,
+        help="Apply the WCTE incidence-angle-dependent efficiency calibration for each mPMT"
+    )
+
 def event_slice(args):
     """The same slice applies to selected ROOT entries and prepared arrays."""
     return slice(args.start, None if args.limit is None else args.start + args.limit)
@@ -73,6 +79,8 @@ def launch(args, detector, *, no_yield=None, settings=None, calibration_flags=()
         command += ["--cache-directory", str(args.cache_directory)]
     if no_yield is not None:
         command.append("--no-yield" if no_yield else "--absolute-yield")
+    if detector == "WCTE" and args.mpmt_efficiency:
+        command.append("--mpmt-efficiency")
     if args.uncertainties:
         command.append("--uncertainties")
     if args.mcs_coefficients:

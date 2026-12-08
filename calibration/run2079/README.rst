@@ -9,7 +9,7 @@ The SHA-256 of the source survey file is
 b1399d1643da4d9482214110318af5807fac276ea395a370d8dca47907871b64.
 
 The hit preparation uses calibrated time and ADC hits, 143 ADC/PE, and the
-strict [-20,+5] ns window around the prompt peak. It derives the event time
+strict [-20,+20] ns window around the prompt peak. It derives the event time
 origin from 0.5 ns bins after a photon time-of-flight correction referenced
 to [0,0,-1350] mm. The vertex coordinates are fitted independently.
 

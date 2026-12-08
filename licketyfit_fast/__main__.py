@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from .paths import ROOT, limit_numerical_threads
-from .runners import mcs_output_flag, wcte_yield_flags
+from .runners import mcs_output_flag, wcte_efficiency_flag, wcte_yield_flags
 
 def main(argv=None, *, event_slice=slice(None), source=None, truth_reader=None):
     started = time.monotonic()
@@ -25,6 +25,7 @@ def main(argv=None, *, event_slice=slice(None), source=None, truth_reader=None):
     parser.add_argument("--events", type=int, nargs="+", help="Selected zero-based event indices; default all")
     parser.add_argument("--workers", type=int, default=1, help="Independent single-CPU workers")
     wcte_yield_flags(parser)
+    wcte_efficiency_flag(parser)
     parser.add_argument(
         "--uncertainties", action=argparse.BooleanOptionalAction, default=False,
         help="Report approximate per-event parameter errors and covariance"
@@ -43,6 +44,8 @@ def main(argv=None, *, event_slice=slice(None), source=None, truth_reader=None):
         parser.error("--workers must be positive")
     if args.detector == "IWCD" and (args.no_yield or args.run2079 or args.real_data_directory):
         parser.error("Accepted IWCD mode requires yield ON and its own detector geometry")
+    if args.detector == "IWCD" and args.mpmt_efficiency:
+        parser.error("--mpmt-efficiency applies only to WCTE")
     if (args.run2079 or args.real_data_directory) and not args.no_yield:
         parser.error("Real WCTE data uses an event-specific light scale.")
     if args.run2079 and args.real_data_directory:
@@ -136,6 +139,7 @@ def run_metadata(args, options, source, selection, *, iwcd_data):
             from .runtime_wcte.options import FitOptions
 
             settings.update(asdict(FitOptions()))
+        settings["mpmt_efficiency"] = args.mpmt_efficiency
     else:
         if options is None:
             from licketyfit.detectors.profiles import IWCD_SIMULATION
@@ -211,6 +215,8 @@ def fit_batch(args, work, indices, options, option_flag):
                 command += ["--real-data-directory", str(args.real_data_directory)]
             if args.wcte_simulation_directory:
                 command += ["--wcte-simulation-directory", str(args.wcte_simulation_directory.resolve())]
+            if args.mpmt_efficiency:
+                command.append("--mpmt-efficiency")
             if option_flag is not None:
                 command += [option_flag, str(option_snapshot)]
             log_path = work / f"worker_{stage}_{number:04d}.log"

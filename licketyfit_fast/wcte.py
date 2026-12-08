@@ -15,7 +15,7 @@ class WCTEFitter:
     """
     def __init__(
         self, *, absolute_yield=False, cache_directory=None, real_data_directory=None, verify_handoff=False,
-        simulation_data_directory=None, options=None, uncertainties=False
+        simulation_data_directory=None, options=None, uncertainties=False, mpmt_efficiency=False
     ):
         cache = configure("wcte", cache_directory or Path.home() / ".cache/licketyfit-fast/wcte")
         from licketyfit_fast.engine import DetectorEngine
@@ -27,7 +27,7 @@ class WCTEFitter:
         self.engine = DetectorEngine(
             search=self._search, absolute_yield=absolute_yield, cache_directory=cache / "kernels",
             real_data_directory=real_data_directory, wcte_simulation_directory=simulation_data_directory,
-            wcte_options=options
+            wcte_options=options, wcte_mpmt_efficiency=mpmt_efficiency
         )
         self.verify_handoff = bool(verify_handoff)
         self.real_data = real_data_directory is not None
@@ -81,4 +81,6 @@ class WCTEFitter:
                 return self.fit_arrays(charge, times, bounds)
         from licketyfit.fitter import fit_wcte_arrays
 
-        return fit_wcte_arrays(self, charge, times, (0.0, 30.0) if bounds is None else bounds)
+        if bounds is None:
+            bounds = self.engine.native.prompt.bounds(times)
+        return fit_wcte_arrays(self, charge, times, bounds)

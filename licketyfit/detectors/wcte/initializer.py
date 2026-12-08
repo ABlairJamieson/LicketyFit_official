@@ -2,9 +2,7 @@
 
 from pathlib import Path
 import os
-import numpy as np
 from licketyfit.fitter import Fitter
-from licketyfit.io.hits import PromptSelection
 from licketyfit.seeding.analytic import fit_analytic_seed
 from licketyfit.physics.secondary_electrons.statistics import SourceStatistics
 from licketyfit.physics.secondary_electrons.fields import SourceFields
@@ -17,12 +15,6 @@ class FastWCTE(Fitter):
     """Use prompt timing for seeds, then a measured coarse-search budget."""
     def _event(self, charge, times, prompt_bounds):
         search, response = super()._event(charge, times, prompt_bounds)
-        upper = min(PromptSelection().bounds(times[np.isfinite(times)])[1], prompt_bounds[1])
-        if upper < prompt_bounds[1]:
-            q, t = charge.copy(), times.copy()
-            keep = np.isfinite(t) & (t > prompt_bounds[0]) & (t < upper)
-            q[~keep], t[~keep] = 0, np.nan
-            search, _ = super()._event(q, t, (prompt_bounds[0], upper))
         if os.environ.get("LF_NATIVE_SELECTED") == "1" and hasattr(response, "fixed_light_scale"):
             from licketyfit.readout.selected_fixed import kernel
 
