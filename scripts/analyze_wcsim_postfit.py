@@ -8,6 +8,13 @@ import json
 import math
 from pathlib import Path
 import pickle
+import sys
+
+import numpy as np
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from LicketyFit.TimeClustering import event_hit_times
 
 
 def input_key(value):
@@ -97,12 +104,96 @@ def plot(rows, out):
     plt.close(fig)
 
 
+def timing_histograms(rows, source, width_ns):
+    """Reapply the recorded window to original digits, not to fit observables."""
+    edges = np.linspace(-200., width_ns + 200., 91)
+    counts = np.zeros((2, len(edges) - 1), dtype=int)
+    outside = 0
+    with np.load(source, allow_pickle=True) as archive:
+        keys = ("digi_hit_time", "digi_hit_charge", "digi_hit_pmt",
+                "digi_hit_trigger", "trigger_time")
+        columns = {k: archive[k] for k in keys if k in archive.files}
+    for row in rows:
+        if not row["pass_charge"] or row["status"] != "prompt":
+            continue
+        index = int(row["event_index"])
+        event = {k: col[index] for k, col in columns.items()}
+        mode = row["time_mode"]
+        if mode not in {"trigger_plus", "raw", "raw_missing_trigger_metadata"}:
+            raise ValueError(f"Unknown topology timing convention: {mode}")
+        times, _ = event_hit_times(event, "trigger-plus" if mode == "trigger_plus" else "raw")
+        q = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
+        ids = np.asarray(event["digi_hit_pmt"]).reshape(-1)
+        valid = np.isfinite(q) & (q > 0) & np.isfinite(times)
+        relative = times[valid] - float(row["prompt_start_ns"])
+        keep = (relative >= 0) & (relative < width_ns)
+        if (keep.sum() != int(row["prompt_digits"])
+                or np.unique(ids[valid][keep]).size != int(row["prompt_pmts"])
+                or not np.isclose(q[valid][keep].sum(), float(row["prompt_charge"]))):
+            raise ValueError(f"Prompt window does not reproduce topology CSV at entry {index}")
+        counts[0] += np.histogram(relative, bins=edges)[0]
+        outside += np.count_nonzero((relative < edges[0]) | (relative > edges[-1]))
+        if row["pass_prompt"]:
+            counts[1] += np.histogram(relative[keep], bins=edges)[0]
+    return edges, counts, int(outside)
+
+
+def plot_hits(rows, out, charge_max, width_ns, timing=None):
+    import matplotlib.pyplot as plt
+
+    selected = [r for r in rows if r["pass_charge"]]
+    prompt = [r for r in rows if r["pass_prompt"]]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    for ax, raw, cut, xlabel in [
+        (axes[0, 0], "total_pmts", "prompt_pmts", "Distinct PMTs per event"),
+        (axes[0, 1], "total_digits", "prompt_digits", "Digits per event"),
+        (axes[1, 0], "total_charge", "prompt_charge", "Digitized charge per event"),
+    ]:
+        all_values = [float(r[raw]) for r in rows]
+        edges = np.histogram_bin_edges([0.] + all_values
+                                      + ([charge_max] if raw == "total_charge" else []), bins=60)
+        for label, subset, key in [
+            ("All matched events: all hits", rows, raw),
+            ("Charge < cut: all hits", selected, raw),
+            ("Charge + prompt cuts: prompt hits only", prompt, cut),
+        ]:
+            if subset:
+                ax.hist([float(r[key]) for r in subset], bins=edges, histtype="step",
+                        label=f"{label} (n={len(subset):,})")
+        if raw == "total_charge":
+            ax.axvline(charge_max, color="k", ls="--", label=f"Total charge cut: {charge_max:g}")
+        ax.set(xlabel=xlabel, ylabel="Events / bin", yscale="log")
+        ax.legend(fontsize=8)
+
+    ax = axes[1, 1]
+    if timing is not None:
+        edges, counts, outside = timing
+        ax.stairs(counts[0], edges, label="Charge selected: all timed hits")
+        ax.stairs(counts[1], edges, label="Charge + prompt cuts: prompt hits only")
+        ax.axvspan(0, width_ns, alpha=.15, label=f"{width_ns:g} ns window")
+        ax.set(xlabel="Time relative to recorded prompt start (ns)", ylabel="Digits / bin",
+               title=f"{outside:,} all-time digits outside view")
+    else:
+        ax.hist([float(r["prompt_start_ns"]) for r in prompt], bins=50, histtype="step",
+                label="Selected event window starts")
+        ax.set(xlabel="Prompt window start on analysis clock (ns)", ylabel="Events / bin",
+               title="NPZ required for hit-time distribution")
+    if (timing is None and not prompt) or (timing is not None and not counts.any()):
+        ax.text(.5, .5, "No hits to plot", transform=ax.transAxes, ha="center")
+    else:
+        ax.set_yscale("log")
+    ax.legend(fontsize=8)
+    fig.savefig(out / "postfit_hit_cuts.png", dpi=150)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fits", type=Path, help="Trusted LicketyFit .dict pickle from your run")
     parser.add_argument("topology", type=Path, help="event_topology.csv for the same original input")
     parser.add_argument("--charge-max", type=float, default=1500.)
     parser.add_argument("--min-prompt-pmts", type=int, default=1)
+    parser.add_argument("--input-npz", type=Path, help="Local copy of the original NPZ if moved")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     if not math.isfinite(args.charge_max) or args.charge_max <= 0 or args.min_prompt_pmts < 1:
@@ -111,10 +202,22 @@ def main():
         fits = pickle.load(handle)
     with args.topology.open(newline="", encoding="utf-8") as handle:
         rows = join_results(fits, csv.DictReader(handle), args.charge_max, args.min_prompt_pmts)
+    topology_summary = args.topology.with_name("summary.json")
+    width_ns = 50.
+    if topology_summary.is_file():
+        width_ns = float(json.loads(topology_summary.read_text(encoding="utf-8"))["prompt_window_ns"])
+    if not math.isfinite(width_ns) or width_ns <= 0:
+        raise ValueError("Invalid prompt width in the topology summary")
+    source = args.input_npz or Path(fits["metadata"]["input_file"])
+    timing = (timing_histograms(rows, source, width_ns)
+              if source.suffix.lower() == ".npz" and source.is_file() else None)
+    if args.input_npz and timing is None:
+        parser.error("--input-npz must point to the original NPZ")
     counts = Counter(scanned=len(rows))
     for key in ("fit_accepted", "pass_charge", "pass_prompt", "selected"):
         counts[key] = sum(row[key] for row in rows)
-    summary = dict(counts, charge_max_exclusive=args.charge_max, min_prompt_pmts=args.min_prompt_pmts)
+    summary = dict(counts, charge_max_exclusive=args.charge_max, min_prompt_pmts=args.min_prompt_pmts,
+                   prompt_window_ns=width_ns, hit_timing_available=timing is not None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "postfit_events.csv").open("w", newline="", encoding="utf-8") as handle:
         fields = list(dict.fromkeys(key for row in rows for key in row))
@@ -123,6 +226,7 @@ def main():
         writer.writerows(rows)
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     plot(rows, args.output_dir)
+    plot_hits(rows, args.output_dir, args.charge_max, width_ns, timing)
     print(json.dumps(summary, indent=2))
 
 

@@ -1,6 +1,25 @@
 import pytest
+import numpy as np
 
-from scripts.analyze_wcsim_postfit import join_results
+from scripts.analyze_wcsim_postfit import join_results, plot, plot_hits, timing_histograms
+
+
+def test_hit_plot_replays_window_including_trigger_offsets(tmp_path):
+    source = tmp_path / "original.npz"
+    np.savez(source, digi_hit_pmt=[[1, 2, 3, 4]], digi_hit_charge=[[1, 2, 3, 4]],
+             digi_hit_time=[[-20, 0, 40, 50]], digi_hit_trigger=[[0, 1, 1, 1]],
+             trigger_time=[[0, 100]])
+    rows = [dict(event_index=0, pass_charge=True, pass_prompt=True, status="prompt",
+                 time_mode="trigger_plus", prompt_start_ns=100, prompt_pmts=2,
+                 prompt_digits=2, prompt_charge=5, total_charge=10, total_pmts=4,
+                 total_digits=4, fit_accepted=True, selected=True)]
+    timing = timing_histograms(rows, source, 50)
+    np.testing.assert_array_equal(timing[1].sum(axis=1), [4, 2])
+    with pytest.raises(ValueError, match="does not reproduce"):
+        timing_histograms(rows, source, 51)
+    plot(rows, tmp_path)
+    plot_hits(rows, tmp_path, 1500, 50, timing)
+    assert (tmp_path / "postfit_hit_cuts.png").stat().st_size > 0
 
 
 def test_postfit_joins_by_source_index_and_keeps_cuts_separate(tmp_path):
