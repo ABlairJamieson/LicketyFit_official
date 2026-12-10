@@ -11,7 +11,8 @@ def test_hit_plot_replays_window_including_trigger_offsets(tmp_path):
     np.savez(source, digi_hit_pmt=[[1, 2, 3, 4]], digi_hit_charge=[[1, 2, 3, 4]],
              digi_hit_time=[[-20, 0, 40, 50]], digi_hit_trigger=[[0, 1, 1, 1]],
              trigger_time=[[0, 100]])
-    rows = [dict(event_index=0, pass_charge=True, pass_prompt=True, pass_cuts=True, status="prompt",
+    rows = [dict(input_file=str(source), event_index=0, pass_charge=True,
+                 pass_prompt=True, pass_cuts=True, status="prompt",
                  time_mode="trigger_plus", prompt_start_ns=100, prompt_pmts=2,
                  prompt_digits=2, prompt_charge=5, total_charge=10, total_pmts=4,
                  total_digits=4, fit_accepted=True, selected=True, truth_direction_z=-.4,
@@ -62,3 +63,14 @@ def test_truth_and_prompt_cut_boundaries(tmp_path):
                 for i, (pid, ke, n) in enumerate(fixtures)]
     rows = join_results(fits, topology, min_prompt_pmts=11, pion_ke_min=75)
     assert [row["selected"] for row in rows] == [False, True, False, False, False]
+
+
+def test_skim_join_uses_export_indices_and_keeps_original_entry(tmp_path):
+    fits = {"metadata": {"input_file": str(tmp_path / "licketyfit_pi_plus.npz")},
+            "source_event_index": [1, 0], "fit_accepted": [True, False]}
+    rows = [dict(input_file="original.npz", event_index=entry,
+                 licketyfit_event_index=index, sample=sample, status="prompt",
+                 total_charge=120, prompt_pmts=20)
+            for sample, index, entry in [("pi+", 0, 4), ("pi-", 0, 3), ("pi+", 1, 7)]]
+    joined = join_results(fits, rows, skim_sample="pi+")
+    assert [(r["fit_input_event_index"], r["event_index"]) for r in joined] == [(1, 7), (0, 4)]

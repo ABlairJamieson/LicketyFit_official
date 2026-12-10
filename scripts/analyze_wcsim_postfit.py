@@ -26,7 +26,8 @@ def input_key(value):
     return path
 
 
-def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_min=None):
+def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_min=None,
+                 skim_sample=None):
     source = fits.get("metadata", {}).get("input_file")
     if not source:
         raise ValueError("Fit output has no metadata.input_file; cannot verify the source")
@@ -35,11 +36,16 @@ def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_mi
     matched = {}
     for row in topology:
         path = row["input_file"]
-        if path not in path_cache:
-            path_cache[path] = input_key(path)
-        if path_cache[path] != source_key:
-            continue
-        index = int(row["event_index"])
+        if skim_sample is None:
+            if path not in path_cache:
+                path_cache[path] = input_key(path)
+            if path_cache[path] != source_key:
+                continue
+            index = int(row["event_index"])
+        else:
+            if row.get("sample") != skim_sample or row.get("licketyfit_event_index") in (None, ""):
+                continue
+            index = int(row["licketyfit_event_index"])
         if index in matched:
             raise ValueError(f"Duplicate topology row for entry {index}")
         matched[index] = row
@@ -78,6 +84,7 @@ def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_mi
         )
         pass_cuts = pass_prompt and pass_truth
         output.append(dict(row, fit_accepted=bool(accepted[i]), pass_charge=pass_charge,
+                           fit_input_event_index=index,
                            pass_prompt=pass_prompt, pass_truth=pass_truth,
                            pass_cuts=pass_cuts, selected=pass_cuts and bool(accepted[i]),
                            **{f"fit_{key}": fits[key][i] for key in columns}))
@@ -173,6 +180,8 @@ def timing_histograms(rows, source, width_ns):
     edges = np.linspace(-200., width_ns + 200., 91)
     counts = np.zeros((2, len(edges) - 1), dtype=int)
     outside = 0
+    if len({input_key(r["input_file"]) for r in rows}) != 1:
+        raise ValueError("Timing replay needs a single original NPZ")
     with np.load(source, allow_pickle=True) as archive:
         keys = ("digi_hit_time", "digi_hit_charge", "digi_hit_pmt",
                 "digi_hit_trigger", "trigger_time")
@@ -260,6 +269,8 @@ def main():
     parser.add_argument("--pion-ke-min", type=float,
                         help="Require true primary charged-pion kinetic energy strictly above this value (MeV)")
     parser.add_argument("--input-npz", type=Path, help="Local copy of the original NPZ if moved")
+    parser.add_argument("--skim-sample", choices=("pi+", "pi-", "gamma"),
+                        help="Join fits of the adjacent exported skim using licketyfit_event_index")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     if not math.isfinite(args.charge_max) or args.charge_max <= 0 or args.min_prompt_pmts < 1:
@@ -268,22 +279,30 @@ def main():
         parser.error("pion-ke-min must be finite and nonnegative")
     with args.fits.open("rb") as handle:
         fits = pickle.load(handle)
+    if args.skim_sample is not None:
+        label = {"pi+": "pi_plus", "pi-": "pi_minus", "gamma": "gamma"}[args.skim_sample]
+        expected = args.topology.with_name(f"licketyfit_{label}.npz")
+        actual = fits.get("metadata", {}).get("input_file")
+        if not actual or input_key(actual) != input_key(expected):
+            parser.error(f"Fit input must be the skim adjacent to the topology CSV: {expected}")
     with args.topology.open(newline="", encoding="utf-8") as handle:
         topology = csv.DictReader(handle)
         if args.pion_ke_min is not None and not {"primary_pid", "pion_kinetic_energy_mev"}.issubset(
             topology.fieldnames or ()
         ):
             parser.error("pion energy cut requires primary_pid and pion_kinetic_energy_mev in the topology CSV")
-        rows = join_results(fits, topology, args.charge_max, args.min_prompt_pmts, args.pion_ke_min)
+        rows = join_results(fits, topology, args.charge_max, args.min_prompt_pmts,
+                            args.pion_ke_min, skim_sample=args.skim_sample)
     topology_summary = args.topology.with_name("summary.json")
     width_ns = 50.
     if topology_summary.is_file():
         width_ns = float(json.loads(topology_summary.read_text(encoding="utf-8"))["prompt_window_ns"])
     if not math.isfinite(width_ns) or width_ns <= 0:
         raise ValueError("Invalid prompt width in the topology summary")
-    source = args.input_npz or Path(fits["metadata"]["input_file"])
+    source = args.input_npz or Path(rows[0]["input_file"])
+    single_source = len({input_key(r["input_file"]) for r in rows}) == 1
     timing = (timing_histograms(rows, source, width_ns)
-              if source.suffix.lower() == ".npz" and source.is_file() else None)
+              if single_source and source.suffix.lower() == ".npz" and source.is_file() else None)
     if args.input_npz and timing is None:
         parser.error("--input-npz must point to the original NPZ")
     counts = Counter(scanned=len(rows))
