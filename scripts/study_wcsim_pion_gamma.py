@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from LicketyFit.TimeClustering import event_hit_times
+from LicketyFit.TimeClustering import _best_window, event_hit_times
 from LicketyFit.TruthTopology import infer_tagged_gamma_topology
 from scripts.read_sim_data import FIT_FIELDS, import_wcsim_file
 
@@ -33,6 +33,8 @@ METRICS = {
 }
 PION_MASS_MEV = 139.57039
 TIMING_EDGES_NS = np.linspace(0, 1000, 201)
+CLOCK_EDGES_NS = np.arange(-2000., 10005., 5.)
+BURST_EDGES_NS = np.arange(-250., 255., 5.)
 
 
 def events(path, limit, gamma_truth=False, pion_truth=False):
@@ -48,7 +50,7 @@ def events(path, limit, gamma_truth=False, pion_truth=False):
                     truth = gamma_truth_fields(reader.get_event_info(), reader.get_tracks())
                 elif pion_truth:
                     info = reader.get_event_info()
-                    truth = pion_truth_fields(info["pid"], info["energy"])
+                    truth = pion_truth_fields(info["pid"], info["energy"], info.get("direction"))
                 yield entry, {
                     "digi_hit_pmt": digits["pmt"],
                     "digi_hit_charge": digits["charge"],
@@ -64,21 +66,28 @@ def events(path, limit, gamma_truth=False, pion_truth=False):
             # NPZ decompresses each column on access. Load each just once.
             keys = (*FIT_FIELDS, "digi_hit_trigger", "trigger_time")
             if pion_truth and {"pid", "energy"}.issubset(archive.files):
-                keys += ("pid", "energy")
+                keys += ("pid", "energy", "direction")
             cols = {key: archive[key] for key in keys if key in FIT_FIELDS or key in archive.files}
         for entry in range(min(limit, len(cols["digi_hit_pmt"]))):
             event = {key: value[entry] for key, value in cols.items()}
-            truth = pion_truth_fields(event["pid"], event["energy"]) if "pid" in event else {}
+            truth = pion_truth_fields(event["pid"], event["energy"], event.get("direction")) if "pid" in event else {}
             yield entry, event, None, truth
 
 
-def pion_truth_fields(pid, energy):
+def pion_truth_fields(pid, energy, direction=None):
     """DataTools stores primary GetE() (total energy in MeV), not kinetic energy."""
     pid, energy = int(pid), float(energy)
     if abs(pid) != 211 or not np.isfinite(energy) or energy < PION_MASS_MEV - 1e-3:
         return {}
-    return {"primary_pid": pid, "primary_energy_mev": energy,
-            "pion_kinetic_energy_mev": max(0., energy - PION_MASS_MEV)}
+    fields = {"primary_pid": pid, "primary_energy_mev": energy,
+              "pion_kinetic_energy_mev": max(0., energy - PION_MASS_MEV)}
+    if direction is not None:
+        direction = np.asarray(direction, dtype=float)
+        norm = np.linalg.norm(direction)
+        if direction.shape == (3,) and np.isfinite(norm) and norm > 0:
+            x, y, z = direction / norm
+            fields.update(truth_direction_z=float(z), truth_phi_deg=float(np.degrees(np.arctan2(y, x))))
+    return fields
 
 
 def gamma_truth_fields(info, tracks):
@@ -132,7 +141,8 @@ def cone_metrics(rays):
     }
 
 
-def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None):
+def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None,
+            clock_hist=None):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -160,6 +170,22 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
     # Repeated digits contribute charge but not extra direction/ring weight.
     _, first = np.unique(ids[keep], return_index=True)
     chosen = keep[first]
+    if clock_hist is not None:
+        raw = np.asarray(event["digi_hit_time"], dtype=float).reshape(-1)[eligible]
+        for name, values in [("Stored digit time", raw), ("Analysis clock (see summary)", times[eligible])]:
+            counter = clock_hist.setdefault(name, np.zeros(len(CLOCK_EDGES_NS) + 2, dtype=int))
+            counter[:-3] += np.histogram(values, bins=CLOCK_EDGES_NS)[0]
+            counter[-3:] += [np.count_nonzero(values < CLOCK_EDGES_NS[0]),
+                             np.count_nonzero(values > CLOCK_EDGES_NS[-1]),
+                             np.count_nonzero(values < 0)]
+        burst = _best_window(times[eligible], ids[eligible], charge[eligible],
+                             np.nextafter(prompt_ns, 0))
+        offsets = times[eligible] - burst.start_ns
+        row.update(densest_window_start_ns=burst.start_ns, densest_window_pmts=burst.n_pmts,
+                   first_to_densest_ns=burst.start_ns - start)
+        counter = clock_hist.setdefault("Relative to densest window",
+                                        np.zeros(len(BURST_EDGES_NS) - 1, dtype=int))
+        counter += np.histogram(offsets, bins=BURST_EDGES_NS)[0]
     if timing is not None and len(chosen) == 1:
         kind = "1 timed PMT overall" if row["timed_pmts"] == 1 else "2+ timed PMTs overall"
         counts = timing.setdefault(kind, np.zeros(len(TIMING_EDGES_NS), dtype=int))
@@ -257,7 +283,7 @@ def plot_selection_diagnostics(rows, timing, args):
     if accepted:
         limit = max(r["total_pmts"] for r in accepted)
         edges = np.arange(limit + 2) - .5
-        for key, label in [("timed_pmts", "Before prompt window"), ("prompt_pmts", "Inside prompt window")]:
+        for key, label in [("timed_pmts", "All valid hit times"), ("prompt_pmts", "Inside prompt window")]:
             ax.hist([r[key] for r in accepted], bins=edges, histtype="step", label=label)
         ax.set_yscale("log")
         ax.legend()
@@ -268,7 +294,7 @@ def plot_selection_diagnostics(rows, timing, args):
         ax.hexbin([r["timed_pmts"] for r in accepted], [r["prompt_pmts"] for r in accepted],
                   gridsize=45, mincnt=1, bins="log")
         ax.plot([0, limit], [0, limit], "k--", lw=1)
-    ax.set(xlabel="Distinct PMTs before prompt window", ylabel="Distinct prompt PMTs")
+    ax.set(xlabel="Distinct PMTs at any valid hit time", ylabel="Distinct prompt PMTs")
 
     ax = axes[1, 1]
     for label, counts in sorted(timing.items()):
@@ -297,6 +323,65 @@ def plot_selection_diagnostics(rows, timing, args):
             if ax.collections:
                 ax.legend()
         fig.savefig(args.output_dir / "pion_truth_energy_vs_hits.png", dpi=150)
+        plt.close(fig)
+
+
+def plot_clock_and_direction(rows, clocks, args):
+    import matplotlib.pyplot as plt
+
+    for group, hist in clocks.items():
+        fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+        fig.suptitle(f"{group}: timing after charge cut; first-hit selection unchanged")
+        for ax, name in zip(axes.flat, ("Stored digit time", "Analysis clock (see summary)")):
+            counts = hist[name]
+            ax.stairs(counts[:-3], CLOCK_EDGES_NS)
+            ax.axvline(0, color="k", ls="--")
+            ax.set(title=f"{name}: {counts[-1]:,} digits below zero",
+                   xlabel="Time (ns)", ylabel="Digits / 5 ns", yscale="log")
+            ax.text(.98, .96, f"Outside view: {sum(counts[-3:-1]):,}",
+                    transform=ax.transAxes, ha="right", va="top")
+        ax = axes[1, 0]
+        delays = [r["first_to_densest_ns"] for r in rows
+                  if r["group"] == group and "first_to_densest_ns" in r]
+        ax.hist(delays, bins=60, histtype="step")
+        ax.axvline(args.prompt_ns, color="k", ls="--")
+        ax.set(xlabel="Densest window start minus first digit (ns)", ylabel="Events / bin", yscale="log")
+        ax = axes[1, 1]
+        ax.stairs(hist["Relative to densest window"], BURST_EDGES_NS)
+        ax.axvspan(0, args.prompt_ns, alpha=.2, label="Diagnostic window")
+        ax.set(xlabel="Time relative to densest window start (ns)", ylabel="Digits / 5 ns", yscale="log")
+        ax.legend()
+        safe = group.replace("+", "_plus").replace("-", "_minus").replace(": ", "_")
+        fig.savefig(args.output_dir / f"prompt_clock_{safe}.png", dpi=150)
+        plt.close(fig)
+
+    truth = [r for r in rows if "truth_direction_z" in r]
+    if truth:
+        fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+        for sample in ("pi+", "pi-"):
+            all_rows = [r for r in truth if r["sample"] == sample]
+            accepted = [r for r in all_rows if r["status"] != "fails_charge"]
+            paired = [r for r in accepted if r.get("mean_direction_z") is not None]
+            for ax, subset, key, bounds in [
+                (axes[0, 0], all_rows, "truth_direction_z", (-1, 1)),
+                (axes[0, 1], accepted, "truth_direction_z", (-1, 1)),
+                (axes[1, 0], all_rows, "truth_phi_deg", (-180, 180)),
+            ]:
+                if subset:
+                    ax.hist([r[key] for r in subset], bins=np.linspace(*bounds, 25),
+                            histtype="step", density=True, label=f"{sample} (n={len(subset)})")
+            if paired:
+                axes[1, 1].scatter([r["truth_direction_z"] for r in paired],
+                                   [r["mean_direction_z"] for r in paired], s=8, alpha=.3, label=sample)
+        for ax, title, xlabel in zip(
+            axes.flat, ["All scanned", "Charge-selected", "All scanned", "Prompt-hit proxy versus truth"],
+            ["True direction cos(angle to +z)"] * 2 + ["True azimuth (deg)", "True direction cos(angle to +z)"],
+        ):
+            ax.set(title=title, xlabel=xlabel,
+                   ylabel="Prompt hit-ray cos(angle to +z)" if ax is axes[1, 1] else "Unit-area density")
+            if ax.get_legend_handles_labels()[0]:
+                ax.legend()
+        fig.savefig(args.output_dir / "pion_truth_direction.png", dpi=150)
         plt.close(fig)
 
 
@@ -343,6 +428,7 @@ def main():
                 truth[key] = row["production_class"]
     rows = []
     timing = {}
+    clocks = {}
     cutflow = {}
     for sample, paths in samples.items():
         for path in paths:
@@ -362,7 +448,8 @@ def main():
                     group = "gamma: " + event_truth["production_class"]
                 try:
                     row = measure(event, xyz, geometry, np.asarray(args.vertex_cm),
-                                  args.charge_max, args.prompt_ns, args.time_mode, timing)
+                                  args.charge_max, args.prompt_ns, args.time_mode, timing,
+                                  clocks.setdefault(group, {}))
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
                 rows.append(dict(sample=sample, group=group, input_file=str(resolved),
@@ -393,6 +480,7 @@ def main():
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     plot_results(rows, args.output_dir)
     plot_selection_diagnostics(rows, timing, args)
+    plot_clock_and_direction(rows, {k: v for k, v in clocks.items() if v}, args)
     print(json.dumps(summary, indent=2))
     return 0
 

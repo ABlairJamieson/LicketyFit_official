@@ -42,8 +42,11 @@ def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
     assert row["mean_direction_z"] is None
 
     timing = {}
+    clocks = {}
     late = dict(event, digi_hit_time=[0, 10, 51, 1000])
-    measure(late, None, geometry, np.zeros(3), 1501, 50, "auto", timing)
+    late_row = measure(late, None, geometry, np.zeros(3), 1501, 50, "auto", timing, clocks)
+    assert late_row["first_to_densest_ns"] == 10
+    assert late_row["densest_window_pmts"] == 2
     counts = timing["2+ timed PMTs overall"]
     assert (counts[0], counts[10], counts[-1], counts.sum()) == (1, 1, 1, 4)
 
@@ -53,7 +56,8 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     np.savez(source, digi_hit_pmt=[[0, 1, 2, 3], [0, 1, 2, 3]],
              digi_hit_charge=[[1, 1, 1, 1], [500, 500, 500, 500]],
              digi_hit_time=[[0, 1, 2, 3], [0, 1, 2, 3]],
-             pid=[211, 211], energy=[PION_MASS_MEV + 200, PION_MASS_MEV + 400])
+             pid=[211, 211], energy=[PION_MASS_MEV + 200, PION_MASS_MEV + 400],
+             direction=[[0, 0, 2], [1, 0, 0]])
     geo = tmp_path / "geometry.txt"
     geo.write_text("header\n" * 5 + "1 0 1 1 0 1\n2 0 2 0 1 1\n"
                    "3 0 3 -1 0 1\n4 0 4 0 -1 1\n")
@@ -77,3 +81,6 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     assert (output / "ring_correlations.png").stat().st_size > 0
     assert (output / "charge_multiplicity_timing.png").stat().st_size > 0
     assert (output / "pion_truth_energy_vs_hits.png").stat().st_size > 0
+    assert float(rows[0]["truth_direction_z"]) == 1
+    assert (output / "pion_truth_direction.png").stat().st_size > 0
+    assert (output / "prompt_clock_pi_plus.png").stat().st_size > 0

@@ -378,6 +378,12 @@ distributions and `ring_correlations.png` shows the joint distributions.
 `charge_multiplicity_timing.png` shows the total-charge cut, distinct timed PMTs
 before and after the prompt window, and relative hit times for one-prompt-PMT
 events (hits at or after 1000 ns are counted as overflow).
+`prompt_clock_*.png` compares stored and analysis-clock digit times, the
+delay from the first digit to the densest window, and hit times around that
+window. The densest window maximizes distinct PMTs and is diagnostic only:
+it can select a delayed burst. `pion_truth_direction.png` compares generated
+pion direction before and after charge selection and against the prompt
+hit-ray direction, when generator direction is available.
 `pion_truth_energy_vs_hits.png` compares digit and distinct-PMT counts versus
 true primary pion kinetic energy when truth is available. Total multiplicities
 include all scanned entries; prompt multiplicities include only charge-selected
