@@ -90,7 +90,7 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "study", "--pi-plus", str(source), "--pi-minus", str(source),
         "--gamma", str(source), "--geofile", str(geo), "--vertex-cm",
-        "0", "0", "0", "--output-dir", str(output),
+            "0", "0", "0", "--export-licketyfit-input", "--output-dir", str(output),
     ])
     assert main() == 0
     summary = json.loads((output / "summary.json").read_text())
@@ -100,6 +100,12 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     with (output / "event_topology.csv").open(newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert len(rows) == 6
+    assert rows[0]["licketyfit_event_index"] == "0"
+    assert rows[1]["licketyfit_event_index"] == ""
+    with np.load(output / "licketyfit_pi_plus.npz", allow_pickle=True) as fit_input:
+        assert len(fit_input["digi_hit_pmt"]) == 1
+        np.testing.assert_array_equal(fit_input["digi_hit_pmt"][0], [0, 1, 2, 3])
+        np.testing.assert_array_equal(fit_input["digi_hit_time"][0], [0, 1, 2, 3])
     np.testing.assert_allclose(float(rows[0]["pion_kinetic_energy_mev"]), 200)
     assert rows[1]["prompt_pmts"] == ""
     assert (output / "topology_1.png").stat().st_size > 0

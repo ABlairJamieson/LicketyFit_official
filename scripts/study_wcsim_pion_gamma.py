@@ -154,7 +154,7 @@ def cone_metrics(rays):
 
 
 def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None,
-            clock_hist=None, prompt_anchor="densest", vertex_bounds=None):
+            clock_hist=None, prompt_anchor="densest", vertex_bounds=None, fit_hits=None):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -183,6 +183,11 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
     start = burst.start_ns if prompt_anchor == "densest" else first_time
     elapsed = times[eligible] - start
     keep = eligible[(elapsed >= 0) & (elapsed < prompt_ns)]
+    if fit_hits is not None:
+        # Keep all selected digits, not one per PMT. The production fitter
+        # performs its own per-PMT charge and timing aggregation.
+        fit_hits.update(digi_hit_pmt=ids[keep], digi_hit_charge=charge[keep],
+                        digi_hit_time=elapsed[(elapsed >= 0) & (elapsed < prompt_ns)])
     row.update(first_hit_start_ns=first_time,
                first_hit_window_pmts=int(np.unique(ids[eligible[relative_times < prompt_ns]]).size),
                densest_window_start_ns=burst.start_ns, densest_window_pmts=burst.n_pmts,
@@ -479,6 +484,8 @@ def main():
     parser.add_argument("--gamma-root-truth", action="store_true",
                         help="Split native ROOT gamma events by charged-pion truth signature")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--export-licketyfit-input", action="store_true",
+                        help="Export the exact selected digits for the production WCSim fitter")
     args = parser.parse_args()
     if (not np.isfinite([*args.vertex_cm, args.charge_max, args.prompt_ns]).all()
             or min(args.charge_max, args.prompt_ns, args.max_events_per_file) <= 0):
@@ -506,6 +513,7 @@ def main():
                 key = (Path(row["input_file"]).resolve(), int(row["event_index"]))
                 truth[key] = row["production_class"]
     rows = []
+    exported = {}
     timing = {}
     clocks = {}
     cutflow = {}
@@ -526,13 +534,19 @@ def main():
                     group = "gamma: " + truth.get((resolved, entry), "unmatched")
                 if use_root_truth:
                     group = "gamma: " + event_truth["production_class"]
+                fit_hits = {} if args.export_licketyfit_input else None
                 try:
                     row = measure(event, xyz, geometry, np.asarray(args.vertex_cm),
                                   args.charge_max, args.prompt_ns, args.time_mode, timing,
                                   clocks.setdefault(group, {}), prompt_anchor=args.prompt_anchor,
-                                  vertex_bounds=vertex_bounds if xyz is None else None)
+                                  vertex_bounds=vertex_bounds if xyz is None else None,
+                                  fit_hits=fit_hits)
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
+                if fit_hits and row["status"] == "prompt":
+                    records = exported.setdefault(sample, [])
+                    row["licketyfit_event_index"] = len(records)
+                    records.append(fit_hits)
                 rows.append(dict(sample=sample, group=group, input_file=str(resolved),
                                  event_index=entry, **event_truth, **row))
                 counts = cutflow.setdefault(group, Counter())
@@ -545,6 +559,15 @@ def main():
     if not rows:
         raise SystemExit("No events read")
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    for sample, records in exported.items():
+        columns = {}
+        for key in FIT_FIELDS:
+            column = np.empty(len(records), dtype=object)
+            for index, record in enumerate(records):
+                column[index] = record[key]
+            columns[key] = column
+        label = {"pi+": "pi_plus", "pi-": "pi_minus", "gamma": "gamma"}[sample]
+        np.savez_compressed(args.output_dir / f"licketyfit_{label}.npz", **columns)
     fields = list(dict.fromkeys(key for row in rows for key in row))
     with (args.output_dir / "event_topology.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
