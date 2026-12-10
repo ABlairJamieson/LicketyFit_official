@@ -4,7 +4,7 @@ import sys
 
 import numpy as np
 
-from scripts.study_wcsim_pion_gamma import cone_metrics, main, measure
+from scripts.study_wcsim_pion_gamma import PION_MASS_MEV, cone_metrics, main, measure
 
 
 def test_cone_recovers_angle_axis_and_coverage():
@@ -37,15 +37,23 @@ def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
     assert row["prompt_charge"] == 600
     assert row["prompt_digits"] == 3
     assert row["prompt_pmts"] == 2
+    assert row["timed_pmts"] == row["total_pmts"] == 3
     assert row["forward_hit_fraction"] == 0.5
     assert row["mean_direction_z"] is None
+
+    timing = {}
+    late = dict(event, digi_hit_time=[0, 10, 51, 1000])
+    measure(late, None, geometry, np.zeros(3), 1501, 50, "auto", timing)
+    counts = timing["2+ timed PMTs overall"]
+    assert (counts[0], counts[10], counts[-1], counts.sum()) == (1, 1, 1, 4)
 
 
 def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     source = tmp_path / "digits.npz"
     np.savez(source, digi_hit_pmt=[[0, 1, 2, 3], [0, 1, 2, 3]],
              digi_hit_charge=[[1, 1, 1, 1], [500, 500, 500, 500]],
-             digi_hit_time=[[0, 1, 2, 3], [0, 1, 2, 3]])
+             digi_hit_time=[[0, 1, 2, 3], [0, 1, 2, 3]],
+             pid=[211, 211], energy=[PION_MASS_MEV + 200, PION_MASS_MEV + 400])
     geo = tmp_path / "geometry.txt"
     geo.write_text("header\n" * 5 + "1 0 1 1 0 1\n2 0 2 0 1 1\n"
                    "3 0 3 -1 0 1\n4 0 4 0 -1 1\n")
@@ -61,6 +69,11 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
         "scanned": 2, "passes_charge": 1, "has_prompt_hits": 1, "has_ring_fit": 1,
     }
     with (output / "event_topology.csv").open(newline="") as handle:
-        assert len(list(csv.DictReader(handle))) == 6
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 6
+    np.testing.assert_allclose(float(rows[0]["pion_kinetic_energy_mev"]), 200)
+    assert rows[1]["prompt_pmts"] == ""
     assert (output / "topology_1.png").stat().st_size > 0
     assert (output / "ring_correlations.png").stat().st_size > 0
+    assert (output / "charge_multiplicity_timing.png").stat().st_size > 0
+    assert (output / "pion_truth_energy_vs_hits.png").stat().st_size > 0

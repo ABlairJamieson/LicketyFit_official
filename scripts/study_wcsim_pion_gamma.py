@@ -31,9 +31,11 @@ METRICS = {
     "ring_rms_deg": "RMS scatter about ring (deg)",
     "ring_coverage_deg": "Ring azimuth occupied (360° − largest gap)",
 }
+PION_MASS_MEV = 139.57039
+TIMING_EDGES_NS = np.linspace(0, 1000, 201)
 
 
-def events(path, limit, gamma_truth=False):
+def events(path, limit, gamma_truth=False, pion_truth=False):
     """Yield entry, hit fields, native PMT positions (cm), and optional truth."""
     if path.suffix.lower() == ".root":
         reader = import_wcsim_file()(str(path))
@@ -41,7 +43,12 @@ def events(path, limit, gamma_truth=False):
             for entry in range(min(limit, int(reader.nevent))):
                 reader.get_event(entry)
                 digits = reader.get_digitized_hits()
-                truth = gamma_truth_fields(reader.get_event_info(), reader.get_tracks()) if gamma_truth else {}
+                truth = {}
+                if gamma_truth:
+                    truth = gamma_truth_fields(reader.get_event_info(), reader.get_tracks())
+                elif pion_truth:
+                    info = reader.get_event_info()
+                    truth = pion_truth_fields(info["pid"], info["energy"])
                 yield entry, {
                     "digi_hit_pmt": digits["pmt"],
                     "digi_hit_charge": digits["charge"],
@@ -56,9 +63,22 @@ def events(path, limit, gamma_truth=False):
         with np.load(path, allow_pickle=True) as archive:
             # NPZ decompresses each column on access. Load each just once.
             keys = (*FIT_FIELDS, "digi_hit_trigger", "trigger_time")
+            if pion_truth and {"pid", "energy"}.issubset(archive.files):
+                keys += ("pid", "energy")
             cols = {key: archive[key] for key in keys if key in FIT_FIELDS or key in archive.files}
         for entry in range(min(limit, len(cols["digi_hit_pmt"]))):
-            yield entry, {key: value[entry] for key, value in cols.items()}, None, {}
+            event = {key: value[entry] for key, value in cols.items()}
+            truth = pion_truth_fields(event["pid"], event["energy"]) if "pid" in event else {}
+            yield entry, event, None, truth
+
+
+def pion_truth_fields(pid, energy):
+    """DataTools stores primary GetE() (total energy in MeV), not kinetic energy."""
+    pid, energy = int(pid), float(energy)
+    if abs(pid) != 211 or not np.isfinite(energy) or energy < PION_MASS_MEV - 1e-3:
+        return {}
+    return {"primary_pid": pid, "primary_energy_mev": energy,
+            "pion_kinetic_energy_mev": max(0., energy - PION_MASS_MEV)}
 
 
 def gamma_truth_fields(info, tracks):
@@ -112,7 +132,7 @@ def cone_metrics(rays):
     }
 
 
-def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode):
+def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -120,22 +140,32 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode):
         raise ValueError("digit PMT and charge arrays have different lengths")
     good_charge = np.isfinite(charge) & (charge > 0)
     total = float(np.sum(charge[good_charge]))
-    row = {"total_charge": total, "status": "fails_charge", "prompt_pmts": 0}
+    row = {"total_charge": total, "status": "fails_charge",
+           "total_digits": int(good_charge.sum()),
+           "total_pmts": int(np.unique(ids[good_charge]).size)}
     if total >= charge_max:
         return row
     times, clock = event_hit_times(event, time_mode)
     if len(times) != len(ids):
         raise ValueError("digit time and PMT arrays have different lengths")
     valid = good_charge & np.isfinite(times)
-    row.update(status="no_prompt_hits", time_mode=clock, prompt_charge=0.0, prompt_digits=0)
+    row.update(status="no_prompt_hits", time_mode=clock, prompt_charge=0.0,
+               prompt_digits=0, prompt_pmts=0, timed_pmts=int(np.unique(ids[valid]).size))
     if not valid.any():
         return row
     eligible = np.flatnonzero(valid)
     start = float(times[eligible].min())
-    keep = eligible[times[eligible] - start < prompt_ns]
+    relative_times = times[eligible] - start
+    keep = eligible[relative_times < prompt_ns]
     # Repeated digits contribute charge but not extra direction/ring weight.
     _, first = np.unique(ids[keep], return_index=True)
     chosen = keep[first]
+    if timing is not None and len(chosen) == 1:
+        kind = "1 timed PMT overall" if row["timed_pmts"] == 1 else "2+ timed PMTs overall"
+        counts = timing.setdefault(kind, np.zeros(len(TIMING_EDGES_NS), dtype=int))
+        counts[:-1] += np.histogram(relative_times[relative_times < TIMING_EDGES_NS[-1]],
+                                   bins=TIMING_EDGES_NS)[0]
+        counts[-1] += np.count_nonzero(relative_times >= TIMING_EDGES_NS[-1])
     if xyz is None:
         try:
             xyz = np.asarray([geometry[int(ids[i])] for i in chosen])
@@ -210,6 +240,66 @@ def plot_results(rows, output):
     plt.close(fig)
 
 
+def plot_selection_diagnostics(rows, timing, args):
+    import matplotlib.pyplot as plt
+
+    accepted = [r for r in rows if r["status"] != "fails_charge"]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    ax = axes[0, 0]
+    edges = np.histogram_bin_edges([r["total_charge"] for r in rows] + [args.charge_max], bins=80)
+    ax.hist([r["total_charge"] for r in rows], bins=edges, histtype="step", label="All entries")
+    ax.hist([r["total_charge"] for r in accepted], bins=edges, histtype="step", label="Charge selected")
+    ax.axvline(args.charge_max, color="k", ls="--", label=f"Cut: {args.charge_max:g}")
+    ax.set(xlabel="Total digitized charge", ylabel="Events / bin", yscale="log")
+    ax.legend()
+
+    ax = axes[0, 1]
+    if accepted:
+        limit = max(r["total_pmts"] for r in accepted)
+        edges = np.arange(limit + 2) - .5
+        for key, label in [("timed_pmts", "Before prompt window"), ("prompt_pmts", "Inside prompt window")]:
+            ax.hist([r[key] for r in accepted], bins=edges, histtype="step", label=label)
+        ax.set_yscale("log")
+        ax.legend()
+    ax.set(xlabel="Distinct PMTs (charge-selected events)", ylabel="Events / bin")
+
+    ax = axes[1, 0]
+    if accepted:
+        ax.hexbin([r["timed_pmts"] for r in accepted], [r["prompt_pmts"] for r in accepted],
+                  gridsize=45, mincnt=1, bins="log")
+        ax.plot([0, limit], [0, limit], "k--", lw=1)
+    ax.set(xlabel="Distinct PMTs before prompt window", ylabel="Distinct prompt PMTs")
+
+    ax = axes[1, 1]
+    for label, counts in sorted(timing.items()):
+        ax.stairs(counts[:-1], TIMING_EDGES_NS, label=f"{label} ({counts[-1]:,} hits beyond view)")
+    ax.axvline(args.prompt_ns, color="k", ls="--", label="Prompt window end")
+    ax.set(xlabel="Time since first valid digit (ns)", ylabel="Digits / 5 ns",
+           title="Events with one prompt PMT (all hit times)")
+    if timing:
+        ax.set_yscale("log")
+    ax.legend(fontsize=8)
+    fig.savefig(args.output_dir / "charge_multiplicity_timing.png", dpi=150)
+    plt.close(fig)
+
+    truth = [r for r in rows if "pion_kinetic_energy_mev" in r]
+    if truth:
+        fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+        for ax, key, label in zip(axes.flat, ["total_pmts", "total_digits", "prompt_pmts", "prompt_digits"],
+                                 ["Total distinct PMTs", "Total digits", "Prompt distinct PMTs", "Prompt digits"]):
+            for sample in ("pi+", "pi-"):
+                points = [(r["pion_kinetic_energy_mev"], r[key]) for r in truth
+                          if r["sample"] == sample and key in r]
+                if points:
+                    ax.scatter(*np.asarray(points).T, s=9, alpha=.35, label=sample)
+            ax.set(xlabel="True primary pion kinetic energy (MeV)", ylabel=label,
+                   title="All scanned entries" if key.startswith("total") else "Charge-selected entries")
+            if ax.collections:
+                ax.legend()
+        fig.savefig(args.output_dir / "pion_truth_energy_vs_hits.png", dpi=150)
+        plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("pi-plus", "pi-minus", "gamma"):
@@ -252,6 +342,7 @@ def main():
                 key = (Path(row["input_file"]).resolve(), int(row["event_index"]))
                 truth[key] = row["production_class"]
     rows = []
+    timing = {}
     cutflow = {}
     for sample, paths in samples.items():
         for path in paths:
@@ -260,7 +351,10 @@ def main():
             print(f"{sample}: reading {path}", flush=True)
             resolved = path.resolve()
             use_root_truth = sample == "gamma" and args.gamma_root_truth
-            for entry, event, xyz, event_truth in events(path, args.max_events_per_file, use_root_truth):
+            for entry, event, xyz, event_truth in events(
+                path, args.max_events_per_file, gamma_truth=use_root_truth,
+                pion_truth=sample in {"pi+", "pi-"},
+            ):
                 group = sample
                 if sample == "gamma" and args.gamma_truth_csv:
                     group = "gamma: " + truth.get((resolved, entry), "unmatched")
@@ -268,7 +362,7 @@ def main():
                     group = "gamma: " + event_truth["production_class"]
                 try:
                     row = measure(event, xyz, geometry, np.asarray(args.vertex_cm),
-                                  args.charge_max, args.prompt_ns, args.time_mode)
+                                  args.charge_max, args.prompt_ns, args.time_mode, timing)
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
                 rows.append(dict(sample=sample, group=group, input_file=str(resolved),
@@ -291,9 +385,14 @@ def main():
     summary = {"vertex_wcsim_cm": args.vertex_cm, "charge_max_exclusive": args.charge_max,
                "prompt_window_ns": args.prompt_ns, "time_mode_requested": args.time_mode,
                "time_modes_used": Counter(r["time_mode"] for r in rows if "time_mode" in r),
+               "entries_with_pion_truth_energy": dict(Counter(
+                   r["sample"] for r in rows if "pion_kinetic_energy_mev" in r)),
+               "one_prompt_pmt_timing_overflow_digits": {
+                   k: int(v[-1]) for k, v in timing.items()},
                "cutflow": cutflow}
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     plot_results(rows, args.output_dir)
+    plot_selection_diagnostics(rows, timing, args)
     print(json.dumps(summary, indent=2))
     return 0
 

@@ -375,6 +375,13 @@ trigger metadata is recorded in the summary.
 `event_topology.csv` contains one row per scanned event, including rejected
 events. `summary.json` gives the cut flow; `topology_*.png` compares normalized
 distributions and `ring_correlations.png` shows the joint distributions.
+`charge_multiplicity_timing.png` shows the total-charge cut, distinct timed PMTs
+before and after the prompt window, and relative hit times for one-prompt-PMT
+events (hits at or after 1000 ns are counted as overflow).
+`pion_truth_energy_vs_hits.png` compares digit and distinct-PMT counts versus
+true primary pion kinetic energy when truth is available. Total multiplicities
+include all scanned entries; prompt multiplicities include only charge-selected
+entries. The study subtracts the charged-pion rest mass from DataTools total energy.
 Direction and cone fits use one ray per distinct prompt PMT from the supplied
 vertex. The fit reports axis, opening angle, angular RMS, and azimuthal
 coverage: a short arc may give a low RMS without being a full ring.
