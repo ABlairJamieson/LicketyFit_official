@@ -11,7 +11,7 @@ def test_hit_plot_replays_window_including_trigger_offsets(tmp_path):
     np.savez(source, digi_hit_pmt=[[1, 2, 3, 4]], digi_hit_charge=[[1, 2, 3, 4]],
              digi_hit_time=[[-20, 0, 40, 50]], digi_hit_trigger=[[0, 1, 1, 1]],
              trigger_time=[[0, 100]])
-    rows = [dict(event_index=0, pass_charge=True, pass_prompt=True, status="prompt",
+    rows = [dict(event_index=0, pass_charge=True, pass_prompt=True, pass_cuts=True, status="prompt",
                  time_mode="trigger_plus", prompt_start_ns=100, prompt_pmts=2,
                  prompt_digits=2, prompt_charge=5, total_charge=10, total_pmts=4,
                  total_digits=4, fit_accepted=True, selected=True, truth_direction_z=-.4,
@@ -48,3 +48,17 @@ def test_postfit_joins_by_source_index_and_keeps_cuts_separate(tmp_path):
         join_results(fits, topology[:2])
     with pytest.raises(ValueError, match="looser"):
         join_results(fits, topology, charge_max=1501)
+
+
+def test_truth_and_prompt_cut_boundaries(tmp_path):
+    source = str(tmp_path / "original.npz")
+    fixtures = [(211, 75, 11), (-211, 76, 11), (211, 76, 10), (22, 76, 11),
+                (211, "", 11)]
+    fits = {"metadata": {"input_file": source}, "source_event_index": list(range(len(fixtures))),
+            "fit_accepted": [True] * len(fixtures)}
+    topology = [dict(input_file=source, event_index=i, total_charge=100,
+                     prompt_pmts=n, status="prompt", primary_pid=pid,
+                     pion_kinetic_energy_mev=ke)
+                for i, (pid, ke, n) in enumerate(fixtures)]
+    rows = join_results(fits, topology, min_prompt_pmts=11, pion_ke_min=75)
+    assert [row["selected"] for row in rows] == [False, True, False, False, False]

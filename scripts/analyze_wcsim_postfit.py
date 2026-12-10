@@ -26,7 +26,7 @@ def input_key(value):
     return path
 
 
-def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1):
+def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_min=None):
     source = fits.get("metadata", {}).get("input_file")
     if not source:
         raise ValueError("Fit output has no metadata.input_file; cannot verify the source")
@@ -69,8 +69,17 @@ def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1):
         if pass_charge and row["status"] == "fails_charge":
             raise ValueError("Requested charge cut is looser than the topology CSV; regenerate it")
         pass_prompt = pass_charge and bool(prompt_count) and int(prompt_count) >= min_prompt_pmts
+        energy = row.get("pion_kinetic_energy_mev")
+        pid = row.get("primary_pid")
+        pass_truth = pion_ke_min is None or (
+            pid not in (None, "") and abs(int(pid)) == 211
+            and energy not in (None, "") and math.isfinite(float(energy))
+            and float(energy) > pion_ke_min
+        )
+        pass_cuts = pass_prompt and pass_truth
         output.append(dict(row, fit_accepted=bool(accepted[i]), pass_charge=pass_charge,
-                           pass_prompt=pass_prompt, selected=pass_prompt and bool(accepted[i]),
+                           pass_prompt=pass_prompt, pass_truth=pass_truth,
+                           pass_cuts=pass_cuts, selected=pass_cuts and bool(accepted[i]),
                            **{f"fit_{key}": fits[key][i] for key in columns}))
     return output
 
@@ -111,12 +120,14 @@ def truth_pairs(rows, x, y, x_scale=1.):
     return points[np.isfinite(points).all(axis=1)]
 
 
-def plot_selected_truth(rows, out, charge_max, width_ns, min_prompt_pmts):
+def plot_selected_truth(rows, out, charge_max, width_ns, min_prompt_pmts, pion_ke_min=None):
     import matplotlib.pyplot as plt
 
-    passed = [r for r in rows if r["pass_prompt"]]
+    passed = [r for r in rows if r["pass_cuts"]]
     selected = [r for r in passed if r["fit_accepted"]]
     cuts = f"Total charge < {charge_max:g}; at least {min_prompt_pmts} PMT(s) in {width_ns:g} ns"
+    if pion_ke_min is not None:
+        cuts += f"; true charged-pion KE > {pion_ke_min:g} MeV"
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
     fig.suptitle(f"Existing accepted fits after event cuts (n={len(selected):,})\n{cuts}")
     for ax, x, y, label, scale in [
@@ -186,7 +197,7 @@ def timing_histograms(rows, source, width_ns):
             raise ValueError(f"Prompt window does not reproduce topology CSV at entry {index}")
         counts[0] += np.histogram(relative, bins=edges)[0]
         outside += np.count_nonzero((relative < edges[0]) | (relative > edges[-1]))
-        if row["pass_prompt"]:
+        if row["pass_cuts"]:
             counts[1] += np.histogram(relative[keep], bins=edges)[0]
     return edges, counts, int(outside)
 
@@ -195,7 +206,7 @@ def plot_hits(rows, out, charge_max, width_ns, timing=None):
     import matplotlib.pyplot as plt
 
     selected = [r for r in rows if r["pass_charge"]]
-    prompt = [r for r in rows if r["pass_prompt"]]
+    prompt = [r for r in rows if r["pass_cuts"]]
     fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
     for ax, raw, cut, xlabel in [
         (axes[0, 0], "total_pmts", "prompt_pmts", "Distinct PMTs per event"),
@@ -208,7 +219,7 @@ def plot_hits(rows, out, charge_max, width_ns, timing=None):
         for label, subset, key in [
             ("All matched events: all hits", rows, raw),
             ("Charge < cut: all hits", selected, raw),
-            ("Charge + prompt cuts: prompt hits only", prompt, cut),
+            ("All requested cuts: prompt hits only", prompt, cut),
         ]:
             if subset:
                 ax.hist([float(r[key]) for r in subset], bins=edges, histtype="step",
@@ -222,7 +233,7 @@ def plot_hits(rows, out, charge_max, width_ns, timing=None):
     if timing is not None:
         edges, counts, outside = timing
         ax.stairs(counts[0], edges, label="Charge selected: all timed hits")
-        ax.stairs(counts[1], edges, label="Charge + prompt cuts: prompt hits only")
+        ax.stairs(counts[1], edges, label="All requested cuts: prompt hits only")
         ax.axvspan(0, width_ns, alpha=.15, label=f"{width_ns:g} ns window")
         ax.set(xlabel="Time relative to recorded prompt start (ns)", ylabel="Digits / bin",
                title=f"{outside:,} all-time digits outside view")
@@ -246,15 +257,24 @@ def main():
     parser.add_argument("topology", type=Path, help="event_topology.csv for the same original input")
     parser.add_argument("--charge-max", type=float, default=1500.)
     parser.add_argument("--min-prompt-pmts", type=int, default=1)
+    parser.add_argument("--pion-ke-min", type=float,
+                        help="Require true primary charged-pion kinetic energy strictly above this value (MeV)")
     parser.add_argument("--input-npz", type=Path, help="Local copy of the original NPZ if moved")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     if not math.isfinite(args.charge_max) or args.charge_max <= 0 or args.min_prompt_pmts < 1:
         parser.error("charge-max and min-prompt-pmts must be positive")
+    if args.pion_ke_min is not None and (not math.isfinite(args.pion_ke_min) or args.pion_ke_min < 0):
+        parser.error("pion-ke-min must be finite and nonnegative")
     with args.fits.open("rb") as handle:
         fits = pickle.load(handle)
     with args.topology.open(newline="", encoding="utf-8") as handle:
-        rows = join_results(fits, csv.DictReader(handle), args.charge_max, args.min_prompt_pmts)
+        topology = csv.DictReader(handle)
+        if args.pion_ke_min is not None and not {"primary_pid", "pion_kinetic_energy_mev"}.issubset(
+            topology.fieldnames or ()
+        ):
+            parser.error("pion energy cut requires primary_pid and pion_kinetic_energy_mev in the topology CSV")
+        rows = join_results(fits, topology, args.charge_max, args.min_prompt_pmts, args.pion_ke_min)
     topology_summary = args.topology.with_name("summary.json")
     width_ns = 50.
     if topology_summary.is_file():
@@ -267,10 +287,11 @@ def main():
     if args.input_npz and timing is None:
         parser.error("--input-npz must point to the original NPZ")
     counts = Counter(scanned=len(rows))
-    for key in ("fit_accepted", "pass_charge", "pass_prompt", "selected"):
+    for key in ("fit_accepted", "pass_charge", "pass_prompt", "pass_cuts", "selected"):
         counts[key] = sum(row[key] for row in rows)
     summary = dict(counts, charge_max_exclusive=args.charge_max, min_prompt_pmts=args.min_prompt_pmts,
-                   prompt_window_ns=width_ns, hit_timing_available=timing is not None)
+                   prompt_window_ns=width_ns, hit_timing_available=timing is not None,
+                   pion_ke_min_exclusive_mev=args.pion_ke_min)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "postfit_events.csv").open("w", newline="", encoding="utf-8") as handle:
         fields = list(dict.fromkeys(key for row in rows for key in row))
@@ -279,7 +300,8 @@ def main():
         writer.writerows(rows)
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     plot(rows, args.output_dir)
-    plot_selected_truth(rows, args.output_dir, args.charge_max, width_ns, args.min_prompt_pmts)
+    plot_selected_truth(rows, args.output_dir, args.charge_max, width_ns, args.min_prompt_pmts,
+                        args.pion_ke_min)
     plot_hits(rows, args.output_dir, args.charge_max, width_ns, timing)
     print(json.dumps(summary, indent=2))
 
