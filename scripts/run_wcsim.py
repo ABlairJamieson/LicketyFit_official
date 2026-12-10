@@ -14,8 +14,10 @@ from __future__ import annotations
 
 # --- 1. Essential run settings ----------------------------------------------
 
-# Digitized WCSim NPZ input.
-INPUT_FILE = "/eos/user/j/jrimmer/sim_work_dir/WCSim/sim_data/mu-/1kmu-_400MeV_bp.npz"  # Required: set this to your WCSim NPZ file.
+# Digitized WCSim input: the historical NPZ format or native WCSim ROOT.
+# Native ROOT input is decoded through WatChMaL DataTools; set DATATOOLS to
+# that checkout and source its normal PyROOT/WCSim runtime first.
+INPUT_FILE = "/eos/user/j/jrimmer/sim_work_dir/WCSim/sim_data/mu-/1kmu-_400MeV_bp.npz"  # Required input file.
 
 # Supported fit hypotheses: "muon", "pion", "kaon", or "proton".
 FIT_PARTICLE = "muon"

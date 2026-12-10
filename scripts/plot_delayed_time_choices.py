@@ -115,7 +115,7 @@ def plot_choices(data: dict[str, dict[str, list[float]]], output: Path, *,
 def load_basic_diagnostics(events_csv: Path, clusters_csv: Path):
     """Load per-event and per-cluster quantities for simple QA plots."""
     events: dict[str, dict[str, list[float]]] = defaultdict(
-        lambda: {"clusters": [], "prompt_hits": [], "prompt_time": []})
+        lambda: {"clusters": [], "prompt_hits": [], "prompt_charge": [], "prompt_time": []})
     event_particles: dict[tuple[str, str], str] = {}
     with events_csv.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
@@ -140,20 +140,33 @@ def load_basic_diagnostics(events_csv: Path, clusters_csv: Path):
                 prompt_hits = np.nan
             if np.isfinite(prompt_hits):
                 events[particle]["prompt_hits"].append(prompt_hits)
+            try:
+                prompt_charge = float(row.get("prompt_charge", ""))
+            except (TypeError, ValueError):
+                prompt_charge = np.nan
+            if np.isfinite(prompt_charge):
+                events[particle]["prompt_charge"].append(prompt_charge)
 
     clusters: dict[str, dict[str, list[float]]] = defaultdict(
-        lambda: {"hits": [], "delay": []})
+        lambda: {"hits": [], "charge": [], "delay": [], "center_time": []})
     with clusters_csv.open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             particle = event_particles.get((row["input_file"], row["event_index"]), "unknown")
             try:
-                hits, delay = float(row["n_hits"]), float(row["delta_t_ns"])
+                hits = float(row["n_hits"])
+                charge = float(row["charge"])
+                delay = float(row["delta_t_ns"])
+                center_time = float(row["center_ns"])
             except (TypeError, ValueError):
                 continue
             if np.isfinite(hits):
                 clusters[particle]["hits"].append(hits)
+            if np.isfinite(charge):
+                clusters[particle]["charge"].append(charge)
             if np.isfinite(delay):
                 clusters[particle]["delay"].append(delay)
+            if np.isfinite(center_time):
+                clusters[particle]["center_time"].append(center_time)
     return dict(events), dict(clusters)
 
 
@@ -183,10 +196,11 @@ def plot_basic_diagnostics(events, clusters, output_dir: Path, *, bins: int,
         ev = events.get(particle, {})
         cl = clusters.get(particle, {})
         label = PARTICLE_LABELS.get(particle, particle)
-        if ev.get("prompt_hits"):
-            all_hits = ev["prompt_hits"] + cl.get("hits", [])
+        all_hits = ev.get("prompt_hits", []) + cl.get("hits", [])
+        if all_hits:
             axes[0].hist(all_hits, bins=bins, range=(0, 500), histtype="step",
                          linewidth=1.8, label=f"{label} all (n={len(all_hits):,})")
+        if ev.get("prompt_hits"):
             axes[1].hist(ev["prompt_hits"], bins=bins, range=(0, 500), histtype="step",
                          linewidth=1.8, label=f"{label} prompt (n={len(ev['prompt_hits']):,})")
         if cl.get("hits"):
@@ -198,6 +212,29 @@ def plot_basic_diagnostics(events, clusters, output_dir: Path, *, bins: int,
     for ax in axes:
         ax.grid(alpha=.2); ax.legend(fontsize=8)
     paths.append(output_dir / "cluster_hits_all_prompt_delayed.png")
+    label_mc(fig); fig.tight_layout(); fig.savefig(paths[-1], dpi=180); plt.close(fig)
+
+    charge_samples = [value for particle in particles for value in
+                      (events.get(particle, {}).get("prompt_charge", [])
+                       + clusters.get(particle, {}).get("charge", []))]
+    charge_cap = max(float(np.percentile(charge_samples, 99.5)), 1.0e-9) if charge_samples else 1.0
+    charge_edges = np.linspace(0.0, charge_cap, bins + 1)
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    for particle in particles:
+        ev, cl = events.get(particle, {}), clusters.get(particle, {})
+        label = PARTICLE_LABELS.get(particle, particle)
+        populations = (ev.get("prompt_charge", []) + cl.get("charge", []),
+                       ev.get("prompt_charge", []), cl.get("charge", []))
+        for ax, values in zip(axes, populations):
+            if values:
+                shown = int(np.count_nonzero(np.asarray(values) <= charge_cap))
+                ax.hist(values, bins=charge_edges, histtype="step", linewidth=1.8,
+                        label=f"{label} (shown {shown:,}/{len(values):,})")
+    for ax, title in zip(axes, ("All found clusters", "Prompt cluster", "Delayed candidates")):
+        ax.set(xlabel=f"Cluster charge (input units; shown ≤ {charge_cap:.3g})",
+               ylabel="Clusters / bin", title=f"MC — {title}")
+        ax.grid(alpha=.2); ax.legend(fontsize=8)
+    paths.append(output_dir / "cluster_charge_all_prompt_delayed.png")
     label_mc(fig); fig.tight_layout(); fig.savefig(paths[-1], dpi=180); plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
@@ -219,6 +256,29 @@ def plot_basic_diagnostics(events, clusters, output_dir: Path, *, bins: int,
         ax.grid(alpha=.2); ax.legend(fontsize=8)
     paths.append(output_dir / "prompt_and_delayed_cluster_times.png")
     label_mc(fig); fig.tight_layout(); fig.savefig(paths[-1], dpi=180); plt.close(fig)
+
+    time_samples = [value for particle in particles for value in
+                    (events.get(particle, {}).get("prompt_time", [])
+                     + clusters.get(particle, {}).get("center_time", []))]
+    if time_samples:
+        time_lo = min(0.0, float(np.nanmin(time_samples)))
+        time_hi = max(max_ns, float(np.nanmax(time_samples)))
+        time_edges = np.linspace(time_lo, time_hi, bins + 1)
+        fig, ax = plt.subplots(figsize=(10, 5))
+        for particle in particles:
+            ev, cl = events.get(particle, {}), clusters.get(particle, {})
+            label = PARTICLE_LABELS.get(particle, particle)
+            if ev.get("prompt_time"):
+                ax.hist(ev["prompt_time"], bins=time_edges, histtype="step", linewidth=1.8,
+                        label=f"{label} prompt (n={len(ev['prompt_time']):,})")
+            if cl.get("center_time"):
+                ax.hist(cl["center_time"], bins=time_edges, histtype="step", linewidth=1.8,
+                        label=f"{label} delayed candidates (n={len(cl['center_time']):,})")
+        ax.set(xlabel="Cluster center on event time axis (ns; no prompt subtraction)",
+               ylabel="Clusters / bin", title="MC — Prompt and delayed times on the same axis")
+        ax.grid(alpha=.2); ax.legend(fontsize=8)
+        paths.append(output_dir / "all_cluster_times_same_clock.png")
+        label_mc(fig); fig.tight_layout(); fig.savefig(paths[-1], dpi=180); plt.close(fig)
     return paths
 
 

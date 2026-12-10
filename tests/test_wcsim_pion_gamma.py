@@ -1,0 +1,66 @@
+import csv
+import json
+import sys
+
+import numpy as np
+
+from scripts.study_wcsim_pion_gamma import cone_metrics, main, measure
+
+
+def test_cone_recovers_angle_axis_and_coverage():
+    phi = np.arange(16) * 2 * np.pi / 16
+    theta = np.radians(39)
+    rays = np.column_stack((np.sin(theta) * np.cos(phi),
+                            np.sin(theta) * np.sin(phi),
+                            np.full(phi.size, np.cos(theta))))
+    result = cone_metrics(rays)
+    np.testing.assert_allclose(result["ring_axis_z"], 1)
+    np.testing.assert_allclose(result["ring_opening_deg"], 39)
+    assert result["ring_rms_deg"] < 1e-10
+    np.testing.assert_allclose(result["ring_coverage_deg"], 337.5)
+    assert cone_metrics(rays[:3]) == {}
+
+
+def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
+    event = {
+        "digi_hit_pmt": [1, 1, 2, 3],
+        "digi_hit_charge": [100, 200, 300, 900],
+        "digi_hit_time": [0, 10, 49, 0],
+        "digi_hit_trigger": [0, 0, 0, 1],
+        "trigger_time": [0, 50],
+    }
+    geometry = {1: [0, 0, 1], 2: [0, 0, -1]}
+    failed = measure(event, None, geometry, np.zeros(3), 1500, 50, "auto")
+    assert failed["status"] == "fails_charge"
+    row = measure(event, None, geometry, np.zeros(3), 1501, 50, "auto")
+    assert row["total_charge"] == 1500
+    assert row["prompt_charge"] == 600
+    assert row["prompt_digits"] == 3
+    assert row["prompt_pmts"] == 2
+    assert row["forward_hit_fraction"] == 0.5
+    assert row["mean_direction_z"] is None
+
+
+def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
+    source = tmp_path / "digits.npz"
+    np.savez(source, digi_hit_pmt=[[0, 1, 2, 3], [0, 1, 2, 3]],
+             digi_hit_charge=[[1, 1, 1, 1], [500, 500, 500, 500]],
+             digi_hit_time=[[0, 1, 2, 3], [0, 1, 2, 3]])
+    geo = tmp_path / "geometry.txt"
+    geo.write_text("header\n" * 5 + "1 0 1 1 0 1\n2 0 2 0 1 1\n"
+                   "3 0 3 -1 0 1\n4 0 4 0 -1 1\n")
+    output = tmp_path / "output"
+    monkeypatch.setattr(sys, "argv", [
+        "study", "--pi-plus", str(source), "--pi-minus", str(source),
+        "--gamma", str(source), "--geofile", str(geo), "--vertex-cm",
+        "0", "0", "0", "--output-dir", str(output),
+    ])
+    assert main() == 0
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["cutflow"]["gamma"] == {
+        "scanned": 2, "passes_charge": 1, "has_prompt_hits": 1, "has_ring_fit": 1,
+    }
+    with (output / "event_topology.csv").open(newline="") as handle:
+        assert len(list(csv.DictReader(handle))) == 6
+    assert (output / "topology_1.png").stat().st_size > 0
+    assert (output / "ring_correlations.png").stat().st_size > 0

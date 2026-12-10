@@ -332,11 +332,15 @@ python3 scripts/plot_delayed_time_choices.py \
 This is a raw-count comparison with no lifetime fit. It uses `clusters.csv`
 next to `events.csv`; the displayed labels state each rule explicitly. The
 same command also writes basic WCSim QA plots beside the CSVs:
-`clusters_per_event.png`, `cluster_hits_all_prompt_delayed.png`, and
-`prompt_and_delayed_cluster_times.png`. The cluster-size figure separates the
-prompt cluster, delayed candidates, and their combined distribution. The
-prompt-time panel uses the recorded event time convention; the delayed-time
-panel is candidate-center minus prompt-center. These are the WCSim
+`clusters_per_event.png`, `cluster_hits_all_prompt_delayed.png`,
+`cluster_charge_all_prompt_delayed.png`, `prompt_and_delayed_cluster_times.png`,
+and `all_cluster_times_same_clock.png`. The hit-count and charge figures
+separate prompt, delayed candidates, and their combined distributions. The
+same-clock time plot shows prompt and delayed cluster centers without
+subtracting the prompt time; the other timing figure also shows the
+prompt-relative delayed times. The charge plot uses input charge units and
+clips its display at the combined 99.5th percentile, reporting shown/total
+counts in the legend. These are the WCSim
 time-clustering outputs, not the ROOT-data burst-finding algorithm. If using
 older `events.csv` files without `prompt_n_hits`, rerun
 `study_delayed_clusters.py` first so the prompt-cluster hit counts are saved.

@@ -18,13 +18,16 @@ def test_selection_rules_and_plot(tmp_path, monkeypatch):
     clusters = tmp_path / "clusters.csv"
     with clusters.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=[
-            "input_file", "event_index", "rank", "delta_t_ns", "n_hits", "n_pmts", "charge",
+            "input_file", "event_index", "rank", "delta_t_ns", "start_ns", "end_ns",
+            "center_ns", "n_hits", "n_pmts", "charge",
         ])
         writer.writeheader()
         writer.writerow({"input_file": "sim.npz", "event_index": 0, "rank": 1,
-                         "delta_t_ns": 1000, "n_hits": 5, "n_pmts": 10, "charge": 20})
+                         "delta_t_ns": 1000, "start_ns": 1140, "end_ns": 1190,
+                         "center_ns": 1165, "n_hits": 5, "n_pmts": 10, "charge": 20})
         writer.writerow({"input_file": "sim.npz", "event_index": 0, "rank": 2,
-                         "delta_t_ns": 500, "n_hits": 9, "n_pmts": 8, "charge": 10})
+                         "delta_t_ns": 500, "start_ns": 640, "end_ns": 690,
+                         "center_ns": 665, "n_hits": 9, "n_pmts": 8, "charge": 10})
 
     choices = load_delay_choices(events, clusters)["211"]
     assert choices["second"] == [500.0]
@@ -37,6 +40,7 @@ def test_selection_rules_and_plot(tmp_path, monkeypatch):
     assert main() == 0
     assert output.is_file() and output.stat().st_size > 0
     for name in ("clusters_per_event.png", "cluster_hits_all_prompt_delayed.png",
-                 "prompt_and_delayed_cluster_times.png"):
+                 "cluster_charge_all_prompt_delayed.png",
+                 "prompt_and_delayed_cluster_times.png", "all_cluster_times_same_clock.png"):
         plot = tmp_path / name
         assert plot.is_file() and plot.stat().st_size > 0

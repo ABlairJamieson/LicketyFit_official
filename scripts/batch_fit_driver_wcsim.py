@@ -110,6 +110,7 @@ ENERGY_TRUE = _env_float("ENERGY_TRUE", 800.0)
 
 # Maximum number of WCSim events to fit from the input file.
 TOT_EVENTS = _env_int("TOT_EVENTS", 222)
+EVENT_START_INDEX = _env_int("LF_EVENT_START_INDEX", 0)
 
 # Number of fitted events per multiprocessing batch.
 N_EVENTS_PER_BATCH = _env_int("N_EVENTS_PER_BATCH", 100)
@@ -1904,7 +1905,12 @@ def main():
     # Fitting needs only digitized PMT IDs, charges, and times.  Loading the
     # photon/track truth arrays here makes large tagged-gamma files need tens
     # of GB of memory for no benefit.
-    data_raw = read_sim_data(INPUT_FILE, fields=FIT_FIELDS)
+    data_raw = read_sim_data(
+        INPUT_FILE,
+        fields=FIT_FIELDS,
+        start_index=EVENT_START_INDEX,
+        max_events=TOT_EVENTS,
+    )
 
     set_active_particle(FIT_PARTICLE_CANONICAL)
     OVERALL_DISTANCES, INIT_ENERGY_TABLE, _distance_rows = get_energy_distance_tables(
@@ -1945,7 +1951,7 @@ def main():
     obs_ts_all = []
 
     n_available = len(data_raw["digi_hit_time"])
-    n_events_to_process = min(int(TOT_EVENTS), int(n_available))
+    n_events_to_process = int(n_available)
     print("Total events to fit:", n_events_to_process)
 
     for evt_num in range(n_events_to_process):
@@ -2008,6 +2014,9 @@ def main():
             "fixed_ke0_mev": float(FIXED_KE0_MEV) if FIXED_KE0_MEV is not None else None,
             "truth_params": dict(TRUE_PARAMS),
             "input_file": INPUT_FILE,
+            "event_start_index": int(EVENT_START_INDEX),
+            "event_count_requested": int(TOT_EVENTS),
+            "event_count_loaded": int(n_events_to_process),
             "geometry_file": GEOMETRY_FILE,
             "wcsim_pmt_id_mode": WCSIM_PMT_ID_MODE,
             "mapping_path": str(WCSIM_WCTE_MAPPING_PATH),

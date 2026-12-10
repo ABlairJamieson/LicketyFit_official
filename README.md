@@ -1,8 +1,9 @@
 # LicketyFit
 
 LicketyFit reconstructs a **single charged-particle track** from PMT charge and
-hit-time data in a water Cherenkov detector. It accepts digitized WCSim NPZ files
-and real WCTE data, with `muon`, `pion`, `kaon`, and `proton` fit hypotheses.
+hit-time data in a water Cherenkov detector. It accepts digitized WCSim NPZ and
+native WCSim ROOT files, as well as real WCTE data, with `muon`, `pion`, `kaon`,
+and `proton` fit hypotheses.
 It provides batch launchers and an interactive interface that uses the same
 production fitter for one event at a time.
 
@@ -325,14 +326,68 @@ python3 scripts/run_wcsim.py --check
 python3 scripts/run_wcsim.py
 ```
 
-The fit reads `digi_hit_pmt`, `digi_hit_charge`, and `digi_hit_time` from the NPZ.
+For ROOT input, the fit reads WCSim digitized hits directly through WatChMaL
+DataTools' `WCSimFile`; it does not create an intermediate NPZ. Set `DATATOOLS`
+to the DataTools checkout (the directory containing `root_utils/`) and source
+the WCSim/PyROOT runtime before launching. For example:
+
+```bash
+export DATATOOLS=/path/to/WatChMaL/DataTools
+python3 scripts/run_wcsim.py --check
+python3 scripts/run_wcsim.py
+```
+
+The NPZ path remains supported and uses the same `digi_hit_pmt`,
+`digi_hit_charge`, and `digi_hit_time` event fields.
 The normal WCTE mapping is [tables/wcsim_wcte_mapping.txt](tables/wcsim_wcte_mapping.txt).
 Leave `PMT_ID_MODE`, `PMT_ID_OFFSET`, and `WCSIM_WCTE_MAPPING_FILE` at their
 standard values unless the input uses a different ID convention.
 
-`EVENT_START_INDEX` is a zero-based NPZ event index. `N_EVENTS` counts events
-starting there. `INACTIVE_SLOTS=None` uses the WCSim detector-mode default;
+`EVENT_START_INDEX` is a zero-based event index in either input format.
+`N_EVENTS` counts events starting there; ROOT input reads only that requested
+event window into memory. `INACTIVE_SLOTS=None` uses the WCSim detector-mode default;
 this is separate from real-data channel masking.
+
+### WCSim pion–gamma topology pilot
+
+With the WCSim/PyROOT environment and `DATATOOLS` set up, run the study
+directly on three native ROOT samples. Replace `X Y Z` with a common nominal
+vertex in **WCSim cm** (not the WCTE coordinate system). Use samples with
+compatible geometry and beam directions:
+
+```bash
+python3 scripts/study_wcsim_pion_gamma.py \
+  --pi-plus /path/to/pi_plus.root --pi-minus /path/to/pi_minus.root \
+  --gamma /path/to/gamma.root --gamma-root-truth \
+  --vertex-cm X Y Z --max-events-per-file 1000 --output-dir outputs/pion_gamma
+```
+
+The study first keeps events with total positive finite digit charge
+strictly below 1500. It then uses digits in the first 50 ns from the first
+valid digit on the common event clock, not 50 ns from the true interaction.
+This is an observable start-time proxy and can be pulled early by noise.
+`--prompt-ns` and `--charge-max` override the defaults. `--time-mode auto`
+adds each digit's trigger offset once when metadata is present; for native
+ROOT comparisons, `--time-mode trigger-plus` can require that metadata.
+Trusted DataTools NPZ input also works with the matching `--geofile`; missing
+trigger metadata is recorded in the summary.
+
+`event_topology.csv` contains one row per scanned event, including rejected
+events. `summary.json` gives the cut flow; `topology_*.png` compares normalized
+distributions and `ring_correlations.png` shows the joint distributions.
+Direction and cone fits use one ray per distinct prompt PMT from the supplied
+vertex. The fit reports axis, opening angle, angular RMS, and azimuthal
+coverage: a short arc may give a low RMS without being a full ring.
+These are fixed-vertex topology diagnostics, not a reconstructed vertex or a
+particle-ID cut. In particular, the apparent opening can change with the
+assumed vertex; don't interpret it as an intrinsic Cherenkov angle.
+
+`--gamma-root-truth` groups gamma events by the existing conservative
+track-based pion signatures and adds the first e± track start z as a shower
+depth proxy. A `no_pion` label does not prove a pure EM shower. For NPZ gamma
+input, `--gamma-truth-csv` accepts the existing tagged gamma topology CSV
+for the same input paths and entry indices. Standalone pion samples are
+controls; use the truth-split gamma sample to judge photoproduction separation.
 
 ### Real WCTE
 
@@ -813,7 +868,7 @@ range-constraint information before selecting events for an analysis.
 | `scripts/batch_fit_driver.py` | Shared dispatch and embedded WCTE/WCSim standard/general engines |
 | `scripts/single_event_fit.py` | Notebook configuration, event preparation, fitting, and result tables |
 | `scripts/wcte_data_loader_adapter.py`, `scripts/wcte_user_event_file.py` | Collaboration selection, channel masks, and user-event containers |
-| `scripts/read_sim_data.py` | Selective WCSim NPZ loading |
+| `scripts/read_sim_data.py` | Selective WCSim NPZ and native ROOT loading |
 | `LicketyFit/Emitter.py`, `LicketyFit/PMT.py` | Optical predictions and charge/timing likelihoods |
 | `LicketyFit/fast_track_fit.py`, `LicketyFit/cosmic_track_fit.py`, `LicketyFit/adaptive_exact.py` | Geometry constraints, track optimization, and continuation |
 | `LicketyFit/track_parameterization.py`, `LicketyFit/cosmic_navigation.py`, `LicketyFit/multilateration_seeding.py` | Direction charts and general-track navigation |

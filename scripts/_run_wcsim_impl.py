@@ -495,7 +495,7 @@ def _validate(*, check_paths: bool) -> None:
     if check_paths:
         _require_geometry_submodule()
         if not str(INPUT_FILE).strip():
-            raise ValueError("Set INPUT_FILE to the WCSim NPZ file you want to fit")
+            raise ValueError("Set INPUT_FILE to a WCSim NPZ or native WCSim ROOT file")
         if USE_TRUTH_ROOT and not str(TRUTH_ROOT_FILE).strip():
             raise ValueError("USE_TRUTH_ROOT=True requires TRUTH_ROOT_FILE")
         _require_file(INPUT_FILE, "INPUT_FILE")
@@ -1734,7 +1734,7 @@ def _print_run_summary(output_file: str) -> None:
     print_welcome(SEEDING_MODE, INTERACTION_MODE)
     print_details(
         (
-            ("Input NPZ", Path(str(INPUT_FILE)).expanduser()),
+            ("Input file", Path(str(INPUT_FILE)).expanduser()),
             ("Particle", FIT_PARTICLE),
             ("Energy", f"{float(ENERGY_LABEL_MEV):g} MeV"),
             ("Likelihood", LIKELIHOOD_MODE),
