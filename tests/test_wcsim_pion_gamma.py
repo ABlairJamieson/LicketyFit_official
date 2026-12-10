@@ -32,7 +32,7 @@ def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
     geometry = {1: [0, 0, 1], 2: [0, 0, -1]}
     failed = measure(event, None, geometry, np.zeros(3), 1500, 50, "auto")
     assert failed["status"] == "fails_charge"
-    row = measure(event, None, geometry, np.zeros(3), 1501, 50, "auto")
+    row = measure(event, None, geometry, np.zeros(3), 1501, 50, "auto", prompt_anchor="first-hit")
     assert row["total_charge"] == 1500
     assert row["prompt_charge"] == 600
     assert row["prompt_digits"] == 3
@@ -44,11 +44,17 @@ def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
     timing = {}
     clocks = {}
     late = dict(event, digi_hit_time=[0, 10, 51, 1000])
-    late_row = measure(late, None, geometry, np.zeros(3), 1501, 50, "auto", timing, clocks)
+    late_row = measure(late, None, geometry, np.zeros(3), 1501, 50, "auto", timing, clocks,
+                       prompt_anchor="first-hit")
     assert late_row["first_to_densest_ns"] == 10
     assert late_row["densest_window_pmts"] == 2
     counts = timing["2+ timed PMTs overall"]
     assert (counts[0], counts[10], counts[-1], counts.sum()) == (1, 1, 1, 4)
+    selected = measure(late, None, geometry, np.zeros(3), 1501, 50, "auto")
+    assert selected["first_hit_window_pmts"] == 1
+    assert selected["prompt_start_ns"] == 10
+    assert selected["prompt_pmts"] == selected["densest_window_pmts"] == 2
+    assert selected["prompt_charge"] == 500
 
 
 def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
@@ -84,3 +90,4 @@ def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     assert float(rows[0]["truth_direction_z"]) == 1
     assert (output / "pion_truth_direction.png").stat().st_size > 0
     assert (output / "prompt_clock_pi_plus.png").stat().st_size > 0
+    assert (output / "pion_truth_ring_axis.png").stat().st_size > 0

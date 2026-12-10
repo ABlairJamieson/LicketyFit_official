@@ -142,7 +142,7 @@ def cone_metrics(rays):
 
 
 def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None,
-            clock_hist=None):
+            clock_hist=None, prompt_anchor="densest"):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -164,9 +164,17 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
     if not valid.any():
         return row
     eligible = np.flatnonzero(valid)
-    start = float(times[eligible].min())
-    relative_times = times[eligible] - start
-    keep = eligible[relative_times < prompt_ns]
+    first_time = float(times[eligible].min())
+    relative_times = times[eligible] - first_time
+    burst = _best_window(times[eligible], ids[eligible], charge[eligible],
+                         np.nextafter(prompt_ns, 0))
+    start = burst.start_ns if prompt_anchor == "densest" else first_time
+    elapsed = times[eligible] - start
+    keep = eligible[(elapsed >= 0) & (elapsed < prompt_ns)]
+    row.update(first_hit_start_ns=first_time,
+               first_hit_window_pmts=int(np.unique(ids[eligible[relative_times < prompt_ns]]).size),
+               densest_window_start_ns=burst.start_ns, densest_window_pmts=burst.n_pmts,
+               first_to_densest_ns=burst.start_ns - first_time)
     # Repeated digits contribute charge but not extra direction/ring weight.
     _, first = np.unique(ids[keep], return_index=True)
     chosen = keep[first]
@@ -178,11 +186,7 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
             counter[-3:] += [np.count_nonzero(values < CLOCK_EDGES_NS[0]),
                              np.count_nonzero(values > CLOCK_EDGES_NS[-1]),
                              np.count_nonzero(values < 0)]
-        burst = _best_window(times[eligible], ids[eligible], charge[eligible],
-                             np.nextafter(prompt_ns, 0))
         offsets = times[eligible] - burst.start_ns
-        row.update(densest_window_start_ns=burst.start_ns, densest_window_pmts=burst.n_pmts,
-                   first_to_densest_ns=burst.start_ns - start)
         counter = clock_hist.setdefault("Relative to densest window",
                                         np.zeros(len(BURST_EDGES_NS) - 1, dtype=int))
         counter += np.histogram(offsets, bins=BURST_EDGES_NS)[0]
@@ -299,9 +303,9 @@ def plot_selection_diagnostics(rows, timing, args):
     ax = axes[1, 1]
     for label, counts in sorted(timing.items()):
         ax.stairs(counts[:-1], TIMING_EDGES_NS, label=f"{label} ({counts[-1]:,} hits beyond view)")
-    ax.axvline(args.prompt_ns, color="k", ls="--", label="Prompt window end")
+    ax.axvline(args.prompt_ns, color="k", ls="--", label="First-hit window end (comparison)")
     ax.set(xlabel="Time since first valid digit (ns)", ylabel="Digits / 5 ns",
-           title="Events with one prompt PMT (all hit times)")
+           title="Events with one selected PMT (first-digit clock)")
     if timing:
         ax.set_yscale("log")
     ax.legend(fontsize=8)
@@ -331,7 +335,7 @@ def plot_clock_and_direction(rows, clocks, args):
 
     for group, hist in clocks.items():
         fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
-        fig.suptitle(f"{group}: timing after charge cut; first-hit selection unchanged")
+        fig.suptitle(f"{group}: timing after charge cut; selection anchor: {args.prompt_anchor}")
         for ax, name in zip(axes.flat, ("Stored digit time", "Analysis clock (see summary)")):
             counts = hist[name]
             ax.stairs(counts[:-3], CLOCK_EDGES_NS)
@@ -343,12 +347,15 @@ def plot_clock_and_direction(rows, clocks, args):
         ax = axes[1, 0]
         delays = [r["first_to_densest_ns"] for r in rows
                   if r["group"] == group and "first_to_densest_ns" in r]
-        ax.hist(delays, bins=60, histtype="step")
+        shown = [delay for delay in delays if delay <= 5000]
+        ax.hist(shown, bins=np.linspace(0, 5000, 101), histtype="step")
+        ax.set_title(f"{len(delays) - len(shown):,} events beyond 5000 ns")
         ax.axvline(args.prompt_ns, color="k", ls="--")
         ax.set(xlabel="Densest window start minus first digit (ns)", ylabel="Events / bin", yscale="log")
         ax = axes[1, 1]
         ax.stairs(hist["Relative to densest window"], BURST_EDGES_NS)
-        ax.axvspan(0, args.prompt_ns, alpha=.2, label="Diagnostic window")
+        ax.axvspan(0, args.prompt_ns, alpha=.2,
+                   label="Selected window" if args.prompt_anchor == "densest" else "Densest window (comparison)")
         ax.set(xlabel="Time relative to densest window start (ns)", ylabel="Digits / 5 ns", yscale="log")
         ax.legend()
         safe = group.replace("+", "_plus").replace("-", "_minus").replace(": ", "_")
@@ -383,6 +390,24 @@ def plot_clock_and_direction(rows, clocks, args):
                 ax.legend()
         fig.savefig(args.output_dir / "pion_truth_direction.png", dpi=150)
         plt.close(fig)
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
+        for sample in ("pi+", "pi-"):
+            fitted = [r for r in truth if r["sample"] == sample and "ring_axis_z" in r]
+            if fitted:
+                axes[0].scatter([r["truth_direction_z"] for r in fitted],
+                                [r["ring_axis_z"] for r in fitted], s=9, alpha=.4,
+                                label=f"{sample} (n={len(fitted)})")
+                axes[1].scatter([r["ring_coverage_deg"] for r in fitted],
+                                [r["ring_rms_deg"] for r in fitted], s=9, alpha=.4, label=sample)
+        axes[0].plot([-1, 1], [-1, 1], "k--", lw=1)
+        axes[0].set(xlim=(-1, 1), ylim=(-1, 1), xlabel="True pion direction cos(angle to +z)",
+                    ylabel="Fitted ring axis cos(angle to +z)")
+        axes[1].set(xlabel="Ring azimuthal coverage (deg)", ylabel="Ring angular RMS (deg)")
+        for ax in axes:
+            if ax.collections:
+                ax.legend()
+        fig.savefig(args.output_dir / "pion_truth_ring_axis.png", dpi=150)
+        plt.close(fig)
 
 
 def main():
@@ -393,6 +418,8 @@ def main():
                         metavar=("X", "Y", "Z"), help="Common nominal vertex in WCSim coordinates")
     parser.add_argument("--charge-max", type=float, default=1500)
     parser.add_argument("--prompt-ns", type=float, default=50)
+    parser.add_argument("--prompt-anchor", choices=("densest", "first-hit"), default="densest",
+                        help="Use the window with most distinct PMTs, or reproduce the old first-hit cut")
     parser.add_argument("--time-mode", choices=("auto", "raw", "trigger-plus"), default="auto")
     parser.add_argument("--max-events-per-file", type=int, default=1000)
     parser.add_argument("--geofile", type=Path, help="WCSim mapping geofile for NPZ input only")
@@ -449,7 +476,7 @@ def main():
                 try:
                     row = measure(event, xyz, geometry, np.asarray(args.vertex_cm),
                                   args.charge_max, args.prompt_ns, args.time_mode, timing,
-                                  clocks.setdefault(group, {}))
+                                  clocks.setdefault(group, {}), prompt_anchor=args.prompt_anchor)
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
                 rows.append(dict(sample=sample, group=group, input_file=str(resolved),
@@ -471,6 +498,14 @@ def main():
         writer.writerows(rows)
     summary = {"vertex_wcsim_cm": args.vertex_cm, "charge_max_exclusive": args.charge_max,
                "prompt_window_ns": args.prompt_ns, "time_mode_requested": args.time_mode,
+               "prompt_anchor": args.prompt_anchor,
+               "prompt_anchor_comparison": {
+                   group: {
+                       key: sum(r.get(key, 0) >= 4 for r in rows if r["group"] == group)
+                       for key in ("first_hit_window_pmts", "densest_window_pmts")
+                   }
+                   for group in cutflow
+               },
                "time_modes_used": Counter(r["time_mode"] for r in rows if "time_mode" in r),
                "entries_with_pion_truth_energy": dict(Counter(
                    r["sample"] for r in rows if "pion_kinetic_energy_mev" in r)),

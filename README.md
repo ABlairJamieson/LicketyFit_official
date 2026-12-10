@@ -363,9 +363,10 @@ python3 scripts/study_wcsim_pion_gamma.py \
 ```
 
 The study first keeps events with total positive finite digit charge
-strictly below 1500. It then uses digits in the first 50 ns from the first
-valid digit on the common event clock, not 50 ns from the true interaction.
-This is an observable start-time proxy and can be pulled early by noise.
+strictly below 1500. It then selects the 50 ns window with the most distinct
+PMTs on the common event clock, breaking ties by charge. This is not a true
+interaction-time tag and can select a delayed burst. Use
+`--prompt-anchor first-hit` to reproduce the old first-digit selection.
 `--prompt-ns` and `--charge-max` override the defaults. `--time-mode auto`
 adds each digit's trigger offset once when metadata is present; for native
 ROOT comparisons, `--time-mode trigger-plus` can require that metadata.
@@ -380,8 +381,9 @@ before and after the prompt window, and relative hit times for one-prompt-PMT
 events (hits at or after 1000 ns are counted as overflow).
 `prompt_clock_*.png` compares stored and analysis-clock digit times, the
 delay from the first digit to the densest window, and hit times around that
-window. The densest window maximizes distinct PMTs and is diagnostic only:
-it can select a delayed burst. `pion_truth_direction.png` compares generated
+window. The CSV records the multiplicities under both anchors.
+`pion_truth_ring_axis.png` compares the fitted ring axis with truth and shows
+ring residual versus azimuthal coverage. `pion_truth_direction.png` compares generated
 pion direction before and after charge selection and against the prompt
 hit-ray direction, when generator direction is available.
 `pion_truth_energy_vs_hits.png` compares digit and distinct-PMT counts versus
