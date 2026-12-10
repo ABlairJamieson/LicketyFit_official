@@ -4,7 +4,26 @@ import sys
 
 import numpy as np
 
+from LicketyFit.RingVertex import LIGHT_SPEED_CM_NS, fit_ring_vertex
 from scripts.study_wcsim_pion_gamma import PION_MASS_MEV, cone_metrics, main, measure
+
+
+def test_three_seed_fit_moves_vertex_and_recovers_backward_axis():
+    rng = np.random.default_rng(17)
+    vertex = np.array([12., -7., -49.])
+    axis = np.array([.6, 0., -.8])
+    u, v = np.array([0., 1., 0.]), np.cross(axis, [0., 1., 0.])
+    phi = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    theta = np.radians(38.)
+    rays = np.cos(theta) * axis + np.sin(theta) * (np.cos(phi)[:, None] * u + np.sin(phi)[:, None] * v)
+    distances = rng.uniform(45., 100., len(phi))
+    fit = fit_ring_vertex(vertex + distances[:, None] * rays,
+                          200. + distances / LIGHT_SPEED_CM_NS,
+                          ([-160.] * 3, [160.] * 3), cone_metrics)
+    assert fit["free_ring_status"] == "converged"
+    assert fit["free_ring_score"] < fit["free_ring_seed_score"]
+    np.testing.assert_allclose([fit[f"free_ring_vertex_{k}_cm"] for k in "xyz"], vertex, atol=1e-4)
+    np.testing.assert_allclose([fit[f"free_ring_axis_{k}"] for k in "xyz"], axis, atol=1e-5)
 
 
 def test_cone_recovers_angle_axis_and_coverage():

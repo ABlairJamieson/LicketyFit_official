@@ -17,6 +17,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from LicketyFit.TimeClustering import _best_window, event_hit_times
+from LicketyFit.RingVertex import VERTEX_SEEDS_CM, fit_ring_vertex
 from LicketyFit.TruthTopology import infer_tagged_gamma_topology
 from scripts.read_sim_data import FIT_FIELDS, import_wcsim_file
 
@@ -37,11 +38,16 @@ CLOCK_EDGES_NS = np.arange(-2000., 10005., 5.)
 BURST_EDGES_NS = np.arange(-250., 255., 5.)
 
 
-def events(path, limit, gamma_truth=False, pion_truth=False):
+def events(path, limit, gamma_truth=False, pion_truth=False, free_vertex=False):
     """Yield entry, hit fields, native PMT positions (cm), and optional truth."""
     if path.suffix.lower() == ".root":
         reader = import_wcsim_file()(str(path))
         try:
+            bounds = None
+            if free_vertex:
+                pmts = np.array([[reader.geo.GetPMT(i).GetPosition(j) for j in range(3)]
+                                 for i in range(reader.geo.GetWCNumPMT())])
+                bounds = (pmts.min(axis=0), pmts.max(axis=0))
             for entry in range(min(limit, int(reader.nevent))):
                 reader.get_event(entry)
                 digits = reader.get_digitized_hits()
@@ -50,13 +56,14 @@ def events(path, limit, gamma_truth=False, pion_truth=False):
                     truth = gamma_truth_fields(reader.get_event_info(), reader.get_tracks())
                 elif pion_truth:
                     info = reader.get_event_info()
-                    truth = pion_truth_fields(info["pid"], info["energy"], info.get("direction"))
+                    truth = pion_truth_fields(info["pid"], info["energy"], info.get("direction"), info.get("position"))
                 yield entry, {
                     "digi_hit_pmt": digits["pmt"],
                     "digi_hit_charge": digits["charge"],
                     "digi_hit_time": digits["time"],
                     "digi_hit_trigger": digits["trigger"],
                     "trigger_time": reader.get_triggers()["time"],
+                    "vertex_bounds": bounds,
                 }, np.asarray(digits["position"], dtype=float).reshape(-1, 3), truth
         finally:
             if reader.file.IsOpen():
@@ -66,15 +73,16 @@ def events(path, limit, gamma_truth=False, pion_truth=False):
             # NPZ decompresses each column on access. Load each just once.
             keys = (*FIT_FIELDS, "digi_hit_trigger", "trigger_time")
             if pion_truth and {"pid", "energy"}.issubset(archive.files):
-                keys += ("pid", "energy", "direction")
+                keys += ("pid", "energy", "direction", "position")
             cols = {key: archive[key] for key in keys if key in FIT_FIELDS or key in archive.files}
         for entry in range(min(limit, len(cols["digi_hit_pmt"]))):
             event = {key: value[entry] for key, value in cols.items()}
-            truth = pion_truth_fields(event["pid"], event["energy"], event.get("direction")) if "pid" in event else {}
+            truth = pion_truth_fields(event["pid"], event["energy"], event.get("direction"),
+                                      event.get("position")) if "pid" in event else {}
             yield entry, event, None, truth
 
 
-def pion_truth_fields(pid, energy, direction=None):
+def pion_truth_fields(pid, energy, direction=None, position=None):
     """DataTools stores primary GetE() (total energy in MeV), not kinetic energy."""
     pid, energy = int(pid), float(energy)
     if abs(pid) != 211 or not np.isfinite(energy) or energy < PION_MASS_MEV - 1e-3:
@@ -87,6 +95,10 @@ def pion_truth_fields(pid, energy, direction=None):
         if direction.shape == (3,) and np.isfinite(norm) and norm > 0:
             x, y, z = direction / norm
             fields.update(truth_direction_z=float(z), truth_phi_deg=float(np.degrees(np.arctan2(y, x))))
+    if position is not None:
+        position = np.asarray(position, dtype=float)
+        if position.shape == (3,) and np.isfinite(position).all():
+            fields.update({f"truth_vertex_{k}_cm": float(v) for k, v in zip("xyz", position)})
     return fields
 
 
@@ -142,7 +154,7 @@ def cone_metrics(rays):
 
 
 def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None,
-            clock_hist=None, prompt_anchor="densest"):
+            clock_hist=None, prompt_anchor="densest", vertex_bounds=None):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -176,8 +188,9 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
                densest_window_start_ns=burst.start_ns, densest_window_pmts=burst.n_pmts,
                first_to_densest_ns=burst.start_ns - first_time)
     # Repeated digits contribute charge but not extra direction/ring weight.
-    _, first = np.unique(ids[keep], return_index=True)
-    chosen = keep[first]
+    ordered = keep[np.argsort(times[keep], kind="stable")]
+    _, first = np.unique(ids[ordered], return_index=True)
+    chosen = ordered[first]
     if clock_hist is not None:
         raw = np.asarray(event["digi_hit_time"], dtype=float).reshape(-1)[eligible]
         for name, values in [("Stored digit time", raw), ("Analysis clock (see summary)", times[eligible])]:
@@ -218,6 +231,9 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
         forward_hit_fraction=float(np.mean(rays[:, 2] > 0)),
         **cone_metrics(rays),
     )
+    bounds = vertex_bounds if vertex_bounds is not None else event.get("vertex_bounds")
+    if bounds is not None:
+        row.update(fit_ring_vertex(xyz, times[chosen], bounds, cone_metrics))
     return row
 
 
@@ -410,6 +426,37 @@ def plot_clock_and_direction(rows, clocks, args):
         plt.close(fig)
 
 
+def plot_free_vertex_comparison(rows, output):
+    """Compare the same events under the two fits; truth never enters either fit."""
+    import matplotlib.pyplot as plt
+
+    clean = [r for r in rows if r.get("free_ring_status") == "converged"
+             and not r["free_ring_at_vertex_bound"]]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    fig.suptitle(f"Movable vertex: {len(clean):,} converged fits away from vertex bounds")
+    for ax, key, ylabel in [
+        (axes[0, 0], "ring_axis_z", "Fixed-vertex ring axis z"),
+        (axes[0, 1], "free_ring_axis_z", "Free-vertex ring axis z"),
+    ]:
+        paired = [r for r in clean if "truth_direction_z" in r and "ring_axis_z" in r]
+        ax.scatter([r["truth_direction_z"] for r in paired], [r[key] for r in paired], s=8, alpha=.4)
+        ax.plot([-1, 1], [-1, 1], "k--", lw=1)
+        ax.set(xlabel="True pion direction z", ylabel=ylabel, xlim=(-1, 1), ylim=(-1, 1))
+    paired = [r for r in clean if "truth_vertex_z_cm" in r]
+    axes[1, 0].scatter([r["truth_vertex_z_cm"] for r in paired],
+                       [r["free_ring_vertex_z_cm"] for r in paired], s=8, alpha=.4)
+    axes[1, 0].set(xlabel="True pion start z (cm)", ylabel="Fitted vertex z (cm)")
+    for seed in VERTEX_SEEDS_CM:
+        subset = [r["free_ring_vertex_z_cm"] for r in clean if r["free_ring_seed_z_cm"] == seed[2]]
+        if subset:
+            axes[1, 1].hist(subset, bins=30, histtype="step", label=f"Seed z = {seed[2]:g} cm")
+    axes[1, 1].set(xlabel="Fitted vertex z (cm)", ylabel="Events / bin")
+    if clean:
+        axes[1, 1].legend()
+    fig.savefig(output / "free_vertex_comparison.png", dpi=150)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("pi-plus", "pi-minus", "gamma"):
@@ -418,6 +465,8 @@ def main():
                         metavar=("X", "Y", "Z"), help="Common nominal vertex in WCSim coordinates")
     parser.add_argument("--charge-max", type=float, default=1500)
     parser.add_argument("--prompt-ns", type=float, default=50)
+    parser.add_argument("--free-vertex", action="store_true",
+                        help="Also fit a movable vertex from the best of three longitudinal seeds")
     parser.add_argument("--prompt-anchor", choices=("densest", "first-hit"), default="densest",
                         help="Use the window with most distinct PMTs, or reproduce the old first-hit cut")
     parser.add_argument("--time-mode", choices=("auto", "raw", "trigger-plus"), default="auto")
@@ -442,11 +491,14 @@ def main():
     if args.gamma_root_truth and (args.gamma_truth_csv or any(p.suffix.lower() != ".root" for p in args.gamma)):
         parser.error("--gamma-root-truth requires ROOT gamma input and no truth CSV")
     geometry = None
+    vertex_bounds = None
     if any(p.suffix.lower() == ".npz" for files in samples.values() for p in files):
         if args.geofile is None:
             parser.error("--geofile is required for NPZ input")
         table = np.loadtxt(args.geofile, skiprows=5, usecols=(0, 3, 4, 5), ndmin=2)
         geometry = {int(row[0]) - args.npz_tube_offset: row[1:] for row in table}
+        if args.free_vertex:
+            vertex_bounds = (table[:, 1:].min(axis=0), table[:, 1:].max(axis=0))
     truth = {}
     if args.gamma_truth_csv:
         with args.gamma_truth_csv.open(newline="", encoding="utf-8") as handle:
@@ -467,6 +519,7 @@ def main():
             for entry, event, xyz, event_truth in events(
                 path, args.max_events_per_file, gamma_truth=use_root_truth,
                 pion_truth=sample in {"pi+", "pi-"},
+                free_vertex=args.free_vertex,
             ):
                 group = sample
                 if sample == "gamma" and args.gamma_truth_csv:
@@ -476,7 +529,8 @@ def main():
                 try:
                     row = measure(event, xyz, geometry, np.asarray(args.vertex_cm),
                                   args.charge_max, args.prompt_ns, args.time_mode, timing,
-                                  clocks.setdefault(group, {}), prompt_anchor=args.prompt_anchor)
+                                  clocks.setdefault(group, {}), prompt_anchor=args.prompt_anchor,
+                                  vertex_bounds=vertex_bounds if xyz is None else None)
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
                 rows.append(dict(sample=sample, group=group, input_file=str(resolved),
@@ -499,6 +553,9 @@ def main():
     summary = {"vertex_wcsim_cm": args.vertex_cm, "charge_max_exclusive": args.charge_max,
                "prompt_window_ns": args.prompt_ns, "time_mode_requested": args.time_mode,
                "prompt_anchor": args.prompt_anchor,
+               "free_vertex_seeds_cm": VERTEX_SEEDS_CM if args.free_vertex else None,
+               "free_vertex_status": dict(Counter(r.get("free_ring_status", "not_attempted") for r in rows))
+               if args.free_vertex else None,
                "prompt_anchor_comparison": {
                    group: {
                        key: sum(r.get(key, 0) >= 4 for r in rows if r["group"] == group)
@@ -516,6 +573,8 @@ def main():
     plot_results(rows, args.output_dir)
     plot_selection_diagnostics(rows, timing, args)
     plot_clock_and_direction(rows, {k: v for k, v in clocks.items() if v}, args)
+    if args.free_vertex:
+        plot_free_vertex_comparison(rows, args.output_dir)
     print(json.dumps(summary, indent=2))
     return 0
 

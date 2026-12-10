@@ -404,6 +404,14 @@ input, `--gamma-truth-csv` accepts the existing tagged gamma topology CSV
 for the same input paths and entry indices. Standalone pion samples are
 controls; use the truth-split gamma sample to judge photoproduction separation.
 
+Add `--free-vertex` (requires SciPy) to score vertices at z = -125, -65 and
+0 cm, with x = y = 0, then release the best seed. The fit uses a point-emission
+cone and photon flight times with a free common time offset. Both hemispheres
+are allowed. It uses the same selected hits as the fixed-vertex diagnostic
+and saves both results, the winning seed, and convergence information in
+`event_topology.csv`. See `free_vertex_comparison.png` for the truth comparison.
+This is a diagnostic approximation, not the full track-light fit.
+
 ### Real WCTE
 
 In [scripts/run_wcte.py](scripts/run_wcte.py), configure the run, selection,
