@@ -104,6 +104,59 @@ def plot(rows, out):
     plt.close(fig)
 
 
+def truth_pairs(rows, x, y, x_scale=1.):
+    pairs = [(float(row[x]) * x_scale, float(row[y])) for row in rows
+             if row.get(x) not in (None, "") and row.get(y) not in (None, "")]
+    points = np.asarray(pairs, dtype=float).reshape(-1, 2)
+    return points[np.isfinite(points).all(axis=1)]
+
+
+def plot_selected_truth(rows, out, charge_max, width_ns, min_prompt_pmts):
+    import matplotlib.pyplot as plt
+
+    passed = [r for r in rows if r["pass_prompt"]]
+    selected = [r for r in passed if r["fit_accepted"]]
+    cuts = f"Total charge < {charge_max:g}; at least {min_prompt_pmts} PMT(s) in {width_ns:g} ns"
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), layout="constrained")
+    fig.suptitle(f"Existing accepted fits after event cuts (n={len(selected):,})\n{cuts}")
+    for ax, x, y, label, scale in [
+        (axes[0], "truth_direction_z", "fit_cz", "direction cos(angle to +z)", 1.),
+        (axes[1], "truth_vertex_z_cm", "fit_z", "vertex z (mm)", 10.),
+    ]:
+        points = truth_pairs(selected, x, y, scale)
+        if points.size:
+            ax.scatter(*points.T, s=9, alpha=.45)
+            if y == "fit_cz":
+                ax.set(xlim=(-1.05, 1.05), ylim=(-1.05, 1.05))
+            # Draw in data coordinates so differing axis scales do not distort
+            # the meaning of the reference line.
+            lo, hi = ax.get_xlim()
+            (ref,) = ax.plot([lo, hi], [lo, hi], "k--", lw=1)
+            ref.set_label("Fit = truth")
+            ax.set_xlim(lo, hi)
+            ax.legend(fontsize=8)
+        else:
+            ax.text(.5, .5, "No paired values", transform=ax.transAxes, ha="center")
+        ax.set(xlabel=f"True {label}", ylabel=f"Fitted {label}",
+               title=f"{len(points):,} paired events")
+    fig.savefig(out / "postfit_truth_selected.png", dpi=150)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.5), layout="constrained")
+    fig.suptitle(f"Prompt hits in cut events (n={len(passed):,}; no fit-quality cut)\n{cuts}")
+    for ax, key, label in zip(axes, ("prompt_pmts", "prompt_digits", "prompt_charge"),
+                             ("Distinct prompt PMTs", "Prompt digits", "Prompt digitized charge")):
+        points = truth_pairs(passed, "pion_kinetic_energy_mev", key)
+        if points.size:
+            ax.scatter(*points.T, s=9, alpha=.45)
+        else:
+            ax.text(.5, .5, "No paired pion truth values", transform=ax.transAxes, ha="center")
+        ax.set(xlabel="True primary pion kinetic energy (MeV)", ylabel=label,
+               title=f"{len(points):,} paired events")
+    fig.savefig(out / "postfit_prompt_vs_truth_energy.png", dpi=150)
+    plt.close(fig)
+
+
 def timing_histograms(rows, source, width_ns):
     """Reapply the recorded window to original digits, not to fit observables."""
     edges = np.linspace(-200., width_ns + 200., 91)
@@ -226,6 +279,7 @@ def main():
         writer.writerows(rows)
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     plot(rows, args.output_dir)
+    plot_selected_truth(rows, args.output_dir, args.charge_max, width_ns, args.min_prompt_pmts)
     plot_hits(rows, args.output_dir, args.charge_max, width_ns, timing)
     print(json.dumps(summary, indent=2))
 
