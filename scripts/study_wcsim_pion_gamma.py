@@ -213,7 +213,7 @@ def plot_results(rows, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("pi-plus", "pi-minus", "gamma"):
-        parser.add_argument(f"--{flag}", type=Path, required=True, nargs="+")
+        parser.add_argument(f"--{flag}", type=Path, default=[], nargs="+")
     parser.add_argument("--vertex-cm", type=float, nargs=3, required=True,
                         metavar=("X", "Y", "Z"), help="Common nominal vertex in WCSim coordinates")
     parser.add_argument("--charge-max", type=float, default=1500)
@@ -233,6 +233,10 @@ def main():
             or min(args.charge_max, args.prompt_ns, args.max_events_per_file) <= 0):
         parser.error("vertex must be finite and charge, time and event limits must be positive")
     samples = {"pi+": args.pi_plus, "pi-": args.pi_minus, "gamma": args.gamma}
+    if not any(samples.values()):
+        parser.error("supply at least one sample with --pi-plus, --pi-minus, or --gamma")
+    if (args.gamma_root_truth or args.gamma_truth_csv) and not args.gamma:
+        parser.error("gamma truth options require --gamma input")
     if args.gamma_root_truth and (args.gamma_truth_csv or any(p.suffix.lower() != ".root" for p in args.gamma)):
         parser.error("--gamma-root-truth requires ROOT gamma input and no truth CSV")
     geometry = None
