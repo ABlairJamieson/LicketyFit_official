@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Display selected WCSim skim hits in native WCSim coordinates."""
+
+import argparse
+import csv
+from pathlib import Path
+
+import numpy as np
+
+
+def pick_examples(rows):
+    """Pick high-multiplicity examples in four truth/reconstruction groups."""
+    groups = {}
+    for row in rows:
+        if row["selected"] != "True":
+            continue
+        truth, fit = float(row["truth_direction_z"]), float(row["fit_cz"])
+        if not np.isfinite([truth, fit]).all():
+            continue
+        # Skip nearly transverse cases when automatically sampling hemispheres.
+        if abs(truth) < .25 or abs(fit) < .25:
+            continue
+        key = (truth > 0, truth * fit > 0)
+        if key not in groups or int(row["prompt_pmts"]) > int(groups[key]["prompt_pmts"]):
+            groups[key] = row
+    return [groups[k] for k in sorted(groups)]
+
+
+def draw_event(row, pmts, positions, ids, charge, time, output):
+    import matplotlib.pyplot as plt
+
+    unique, inverse = np.unique(ids, return_inverse=True)
+    hits = np.asarray([positions[int(pmt)] for pmt in unique])
+    summed = np.bincount(inverse, weights=charge)
+    earliest = np.full(len(unique), np.inf)
+    np.minimum.at(earliest, inverse, time)
+    vertex = np.array([float(row[f"truth_vertex_{k}_cm"]) for k in "xyz"])
+    dz = np.clip(float(row["truth_direction_z"]), -1., 1.)
+    phi = np.radians(float(row["truth_phi_deg"]))
+    transverse = np.sqrt(1 - dz**2)
+    axis = np.array([transverse * np.cos(phi), transverse * np.sin(phi), dz])
+    rays = hits - vertex
+    norms = np.linalg.norm(rays, axis=1)
+    good = norms > 0
+    angles = np.degrees(np.arccos(np.clip((rays[good] / norms[good, None]) @ axis, -1, 1)))
+    fig = plt.figure(figsize=(12, 9), layout="constrained")
+    index = int(row["fit_input_event_index"])
+    fig.suptitle(f"Original entry {row['event_index']} | skim entry {index} | "
+                 f"true KE {float(row['pion_kinetic_energy_mev']):.1f} MeV | "
+                 f"true z direction {dz:+.2f}, fit {float(row['fit_cz']):+.2f}")
+    for panel, values, label in [
+        (1, summed, "Summed digitized charge per PMT"),
+        (2, earliest, "First skim digit per PMT (ns)"),
+    ]:
+        ax = fig.add_subplot(2, 2, panel, projection="3d")
+        ax.scatter(*pmts.T, s=2, c=".65", alpha=.25)
+        points = ax.scatter(*hits.T, c=values, s=15, cmap="viridis", depthshade=False)
+        ax.scatter(*vertex, marker="*", s=90, color="crimson", label="True pion start")
+        ax.quiver(*vertex, *axis, length=35, color="crimson", label="True direction")
+        ax.set(xlabel="x (cm)", ylabel="y (cm)", zlabel="z (cm)")
+        ax.set_box_aspect(np.ptp(pmts, axis=0))
+        ax.legend(fontsize=8)
+        fig.colorbar(points, ax=ax, shrink=.65, label=label)
+    ax = fig.add_subplot(2, 2, 3)
+    ax.hist(angles, bins=np.linspace(0, 180, 73), histtype="step")
+    ax.set(xlabel="PMT ray angle to true pion direction (deg)", ylabel="Distinct PMTs / bin",
+           title="Rays drawn from true pion start")
+    ax = fig.add_subplot(2, 2, 4)
+    ax.scatter(earliest[good], angles, c=summed[good], s=10, cmap="viridis")
+    ax.set(xlabel="First skim digit per PMT (ns)", ylabel="PMT ray angle (deg)",
+           title="Does a narrow band appear in early hits?")
+    fig.savefig(output / f"pion_skim_{index:04d}.png", dpi=150)
+    plt.close(fig)
+
+
+def main():
+    import matplotlib
+    matplotlib.use("Agg")
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("skim", type=Path, help="Trusted licketyfit_pi_plus.npz")
+    parser.add_argument("postfit_csv", type=Path, help="postfit_events.csv for this skim fit")
+    parser.add_argument("--geofile", required=True, type=Path)
+    parser.add_argument("--npz-tube-offset", type=int, default=1)
+    parser.add_argument("--skim-entry", type=int, nargs="+", help="Specific skim indices instead of automatic examples")
+    parser.add_argument("--output-dir", required=True, type=Path)
+    args = parser.parse_args()
+    with args.postfit_csv.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if args.skim_entry is None:
+        examples = pick_examples(rows)
+    else:
+        lookup = {int(r["fit_input_event_index"]): r for r in rows}
+        examples = [lookup[index] for index in args.skim_entry]
+    if not examples:
+        parser.error("No display examples found; check the selection or specify --skim-entry")
+    table = np.loadtxt(args.geofile, skiprows=5, usecols=(0, 3, 4, 5), ndmin=2)
+    positions = {int(row[0]) - args.npz_tube_offset: row[1:] for row in table}
+    with np.load(args.skim, allow_pickle=True) as data:
+        ids, charges, times = (data[f"digi_hit_{key}"] for key in ("pmt", "charge", "time"))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for row in examples:
+        i = int(row["fit_input_event_index"])
+        if not 0 <= i < len(ids):
+            raise ValueError(f"Skim index {i} outside file")
+        pmt, charge, time = (np.asarray(col[i], dtype=dtype).reshape(-1)
+                             for col, dtype in [(ids, int), (charges, float), (times, float)])
+        if (len(pmt) != int(row["prompt_digits"]) or len(np.unique(pmt)) != int(row["prompt_pmts"])
+                or not np.isclose(charge.sum(), float(row["prompt_charge"]))):
+            raise ValueError(f"Skim entry {i} does not match the post-fit CSV")
+        draw_event(row, table[:, 1:], positions, pmt, charge, time, args.output_dir)
+        print(f"Displayed skim {i} (original entry {row['event_index']})")
+
+
+if __name__ == "__main__":
+    main()
