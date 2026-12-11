@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Display selected WCSim skim hits in native WCSim coordinates."""
+"""Show selected WCSim skim hits on the bundled WCTE event display."""
 
 import argparse
 import csv
 from pathlib import Path
+import sys
 
 import numpy as np
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def pick_examples(rows):
@@ -30,6 +34,32 @@ def beam_angles(rays):
     """Return azimuth about +z and cosine to +z for nonzero rays."""
     return (np.degrees(np.arctan2(rays[:, 1], rays[:, 0])),
             np.clip(rays[:, 2] / np.linalg.norm(rays, axis=1), -1, 1))
+
+
+def draw_standard_event(row, ids, charge, output, mapping_path, pmt_id_offset):
+    """Use the same detector display and PMT conventions as the LF notebook."""
+    import matplotlib.pyplot as plt
+    from scripts.plot_event import load_wcsim_to_wcte_mapping, plot_event
+
+    mapping = load_wcsim_to_wcte_mapping(mapping_path)
+    tubes = np.unique(ids) + pmt_id_offset
+    invalid = [int(tube) for tube in tubes if int(tube) not in mapping
+               or not (0 <= mapping[int(tube)] // 100 < 106 and mapping[int(tube)] % 100 < 19)]
+    if invalid:
+        raise ValueError(f"PMT tubes missing or invalid in display mapping: {invalid[:10]}")
+    if len({mapping[int(tube)] for tube in tubes}) != len(tubes):
+        raise ValueError("Multiple hit tubes map to the same display PMT")
+    fig, _ = plot_event(np.column_stack((ids, charge)), pmt_id_mode="wcsim",
+                        mapping_path=mapping_path, pmt_id_offset=pmt_id_offset,
+                        quantity="charge", color_label="Summed skim charge", show=False)
+    try:
+        index = int(row["fit_input_event_index"])
+        fig.suptitle(f"Original entry {row['event_index']} | skim entry {index} | "
+                     f"true KE {float(row['pion_kinetic_energy_mev']):.1f} MeV | "
+                     f"true direction z {float(row['truth_direction_z']):+.2f}")
+        fig.savefig(output / f"pion_skim_{index:04d}_wcte.png", dpi=150, bbox_inches="tight")
+    finally:
+        plt.close(fig)
 
 
 def draw_event(row, pmts, positions, ids, charge, time, output):
@@ -109,11 +139,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("skim", type=Path, help="Trusted licketyfit_pi_plus.npz")
     parser.add_argument("postfit_csv", type=Path, help="postfit_events.csv for this skim fit")
-    parser.add_argument("--geofile", required=True, type=Path)
+    from scripts.plot_event import DEFAULT_MAPPING_PATH
+    parser.add_argument("--mapping-file", type=Path, default=DEFAULT_MAPPING_PATH,
+                        help="WCSim tube-to-WCTE channel map; use the same one as the fit")
+    parser.add_argument("--geofile", type=Path,
+                        help="Geometry for optional --truth-angle-diagnostics only")
+    parser.add_argument("--truth-angle-diagnostics", action="store_true",
+                        help="Also render the custom 3D and truth-angle diagnostics")
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--skim-entry", type=int, nargs="+", help="Specific skim indices instead of automatic examples")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
+    if args.truth_angle_diagnostics and args.geofile is None:
+        parser.error("--truth-angle-diagnostics requires --geofile")
     with args.postfit_csv.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     if args.skim_entry is None:
@@ -123,8 +161,9 @@ def main():
         examples = [lookup[index] for index in args.skim_entry]
     if not examples:
         parser.error("No display examples found; check the selection or specify --skim-entry")
-    table = np.loadtxt(args.geofile, skiprows=5, usecols=(0, 3, 4, 5), ndmin=2)
-    positions = {int(row[0]) - args.npz_tube_offset: row[1:] for row in table}
+    if args.truth_angle_diagnostics:
+        table = np.loadtxt(args.geofile, skiprows=5, usecols=(0, 3, 4, 5), ndmin=2)
+        positions = {int(row[0]) - args.npz_tube_offset: row[1:] for row in table}
     with np.load(args.skim, allow_pickle=True) as data:
         ids, charges, times = (data[f"digi_hit_{key}"] for key in ("pmt", "charge", "time"))
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -137,7 +176,9 @@ def main():
         if (len(pmt) != int(row["prompt_digits"]) or len(np.unique(pmt)) != int(row["prompt_pmts"])
                 or not np.isclose(charge.sum(), float(row["prompt_charge"]))):
             raise ValueError(f"Skim entry {i} does not match the post-fit CSV")
-        draw_event(row, table[:, 1:], positions, pmt, charge, time, args.output_dir)
+        draw_standard_event(row, pmt, charge, args.output_dir, args.mapping_file, args.npz_tube_offset)
+        if args.truth_angle_diagnostics:
+            draw_event(row, table[:, 1:], positions, pmt, charge, time, args.output_dir)
         print(f"Displayed skim {i} (original entry {row['event_index']})")
 
 

@@ -1,6 +1,7 @@
 import numpy as np
 
-from scripts.display_pion_skim import beam_angles, draw_event, pick_examples
+from scripts.display_pion_skim import beam_angles, draw_event, draw_standard_event, pick_examples
+from scripts.plot_event import DEFAULT_MAPPING_PATH
 
 
 def test_beam_angles_use_fixed_z_axis():
@@ -23,3 +24,6 @@ def test_pick_examples_and_render(tmp_path):
                np.array([1., 2., 3., 4.]), np.array([2., 4., 6., 1.]), tmp_path)
     assert (tmp_path / "pion_skim_0001.png").stat().st_size > 0
     assert (tmp_path / "pion_skim_0001_angles.png").stat().st_size > 0
+    draw_standard_event(example, np.array([1842, 1841, 1842]), np.array([1., 2., 3.]),
+                        tmp_path, DEFAULT_MAPPING_PATH, 1)
+    assert (tmp_path / "pion_skim_0001_wcte.png").stat().st_size > 0
