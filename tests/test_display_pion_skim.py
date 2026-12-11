@@ -1,6 +1,12 @@
 import numpy as np
 
-from scripts.display_pion_skim import draw_event, pick_examples
+from scripts.display_pion_skim import beam_angles, draw_event, pick_examples
+
+
+def test_beam_angles_use_fixed_z_axis():
+    phi, cos_theta = beam_angles(np.array([[1., 0., 0.], [0., 1., -1.], [0., 0., 2.]]))
+    np.testing.assert_allclose(phi, [0., 90., 0.])
+    np.testing.assert_allclose(cos_theta, [0., -1 / np.sqrt(2), 1.])
 
 
 def test_pick_examples_and_render(tmp_path):
@@ -16,3 +22,4 @@ def test_pick_examples_and_render(tmp_path):
     draw_event(example, pmts, dict(enumerate(pmts)), np.array([0, 1, 2, 1]),
                np.array([1., 2., 3., 4.]), np.array([2., 4., 6., 1.]), tmp_path)
     assert (tmp_path / "pion_skim_0001.png").stat().st_size > 0
+    assert (tmp_path / "pion_skim_0001_angles.png").stat().st_size > 0

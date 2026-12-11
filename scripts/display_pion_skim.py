@@ -26,6 +26,12 @@ def pick_examples(rows):
     return [groups[k] for k in sorted(groups)]
 
 
+def beam_angles(rays):
+    """Return azimuth about +z and cosine to +z for nonzero rays."""
+    return (np.degrees(np.arctan2(rays[:, 1], rays[:, 0])),
+            np.clip(rays[:, 2] / np.linalg.norm(rays, axis=1), -1, 1))
+
+
 def draw_event(row, pmts, positions, ids, charge, time, output):
     import matplotlib.pyplot as plt
 
@@ -45,9 +51,10 @@ def draw_event(row, pmts, positions, ids, charge, time, output):
     angles = np.degrees(np.arccos(np.clip((rays[good] / norms[good, None]) @ axis, -1, 1)))
     fig = plt.figure(figsize=(12, 9), layout="constrained")
     index = int(row["fit_input_event_index"])
-    fig.suptitle(f"Original entry {row['event_index']} | skim entry {index} | "
-                 f"true KE {float(row['pion_kinetic_energy_mev']):.1f} MeV | "
-                 f"true z direction {dz:+.2f}, fit {float(row['fit_cz']):+.2f}")
+    title = (f"Original entry {row['event_index']} | skim entry {index} | "
+             f"true KE {float(row['pion_kinetic_energy_mev']):.1f} MeV | "
+             f"true z direction {dz:+.2f}, fit {float(row['fit_cz']):+.2f}")
+    fig.suptitle(title)
     for panel, values, label in [
         (1, summed, "Summed digitized charge per PMT"),
         (2, earliest, "First skim digit per PMT (ns)"),
@@ -70,6 +77,28 @@ def draw_event(row, pmts, positions, ids, charge, time, output):
     ax.set(xlabel="First skim digit per PMT (ns)", ylabel="PMT ray angle (deg)",
            title="Does a narrow band appear in early hits?")
     fig.savefig(output / f"pion_skim_{index:04d}.png", dpi=150)
+    plt.close(fig)
+
+    # Rays originate at the true start, but the angular axes never rotate.
+    detector_rays = pmts - vertex
+    detector_phi, detector_cos = beam_angles(detector_rays[np.linalg.norm(detector_rays, axis=1) > 0])
+    hit_phi, hit_cos = beam_angles(rays[good])
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.7), layout="constrained", sharey=True)
+    fig.suptitle(title + "\nPMT rays from true pion start; polar axis fixed along beam (+z)")
+    for ax, values, label in [
+        (axes[0], summed, "Summed digitized charge per PMT"),
+        (axes[1], earliest, "First skim digit per PMT (ns)"),
+    ]:
+        ax.scatter(detector_phi, detector_cos, s=6, color=".8", label="All PMT positions")
+        points = ax.scatter(hit_phi, hit_cos, c=values[good], s=16, cmap="viridis")
+        ax.scatter(np.degrees(phi), dz, marker="*", s=160, color="crimson",
+                   edgecolors="white", linewidths=.8, zorder=5, label="True pion direction")
+        ax.set(xlim=(-180, 180), ylim=(-1.03, 1.03),
+               xlabel="Azimuth phi about beam +z (deg)")
+        ax.legend(loc="lower left", fontsize=8)
+        fig.colorbar(points, ax=ax, label=label)
+    axes[0].set_ylabel("cos(theta) relative to beam +z")
+    fig.savefig(output / f"pion_skim_{index:04d}_angles.png", dpi=150)
     plt.close(fig)
 
 
