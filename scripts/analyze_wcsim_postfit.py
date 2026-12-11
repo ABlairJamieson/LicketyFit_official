@@ -62,7 +62,7 @@ def join_results(fits, topology, charge_max=1500., min_prompt_pmts=1, pion_ke_mi
         raise ValueError(f"Missing topology rows for {len(missing)} fit entries from {source}; "
                          f"first missing entry: {min(missing)}")
     columns = [k for k in ("x", "y", "z", "cx", "cy", "cz", "length",
-                           "initial_kinetic_energy_mev") if k in fits]
+                           "initial_kinetic_energy_mev", "range_equivalent_ke_mev") if k in fits]
     if any(len(fits[k]) != len(indices) for k in columns):
         raise ValueError("A fit result column is not aligned with source_event_index")
     output = []

@@ -1,6 +1,6 @@
 import numpy as np
 
-from scripts.display_pion_skim import beam_angles, draw_event, draw_standard_event, pick_examples
+from scripts.display_pion_skim import beam_angles, cone_channels, draw_event, draw_standard_event, pick_examples
 from scripts.plot_event import DEFAULT_MAPPING_PATH
 
 
@@ -8,6 +8,18 @@ def test_beam_angles_use_fixed_z_axis():
     phi, cos_theta = beam_angles(np.array([[1., 0., 0.], [0., 1., -1.], [0., 0., 2.]]))
     np.testing.assert_allclose(phi, [0., 90., 0.])
     np.testing.assert_allclose(cos_theta, [0., -1 / np.sqrt(2), 1.])
+
+
+def test_cone_selects_ring_not_axis_and_rejects_subthreshold():
+    origin = np.zeros(3)
+    axis = [0., 0., -1.]
+    beta = np.sqrt(1 - (1 + 200 / 139.57039)**-2)
+    c = 1 / (1.333 * beta)
+    points = np.array([[np.sqrt(1 - c*c), 0, -c], [0, 0, -1], [0, 0, 1]])
+    angle, selected = cone_channels(points, origin, axis, 200., 1.333, 1.)
+    np.testing.assert_allclose(angle, np.degrees(np.arccos(c)))
+    assert selected.tolist() == [True, False, False]
+    assert cone_channels(points, origin, axis, 10., 1.333, 1.) is None
 
 
 def test_pick_examples_and_render(tmp_path):
@@ -27,3 +39,8 @@ def test_pick_examples_and_render(tmp_path):
     draw_standard_event(example, np.array([1842, 1841, 1842]), np.array([1., 2., 3.]),
                         tmp_path, DEFAULT_MAPPING_PATH, 1)
     assert (tmp_path / "pion_skim_0001_wcte.png").stat().st_size > 0
+    example.update(fit_x=0., fit_y=424.763, fit_z=0., fit_cx=0., fit_cy=0.,
+                   fit_cz=-1., fit_initial_kinetic_energy_mev=200.)
+    draw_standard_event(example, np.array([1842, 1841]), np.array([1., 2.]),
+                        tmp_path, DEFAULT_MAPPING_PATH, 1, ("wcte", 1.333, 5.))
+    assert (tmp_path / "pion_skim_0001_wcte_cones.png").stat().st_size > 0

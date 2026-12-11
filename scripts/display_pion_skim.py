@@ -8,6 +8,10 @@ import sys
 
 import numpy as np
 
+PION_MASS_MEV = 139.57039
+# Same WCSim-to-WCTE vertical origin shift as the existing 3D display.
+WCTE_Y_OFFSET_MM = 424.763
+
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -36,7 +40,71 @@ def beam_angles(rays):
             np.clip(rays[:, 2] / np.linalg.norm(rays, axis=1), -1, 1))
 
 
-def draw_standard_event(row, ids, charge, output, mapping_path, pmt_id_offset):
+def cone_channels(xyz, vertex, direction, kinetic_energy, refractive_index, half_width_deg):
+    """Find PMT centers within an angular band of the point-source cone."""
+    direction = np.asarray(direction, dtype=float)
+    norm = np.linalg.norm(direction)
+    if not np.isfinite(norm) or norm == 0 or not np.isfinite(kinetic_energy) or kinetic_energy <= 0:
+        return None
+    gamma = 1 + kinetic_energy / PION_MASS_MEV
+    beta = np.sqrt(1 - gamma**-2)
+    if refractive_index * beta <= 1:
+        return None
+    opening = np.degrees(np.arccos(1 / (refractive_index * beta)))
+    rays = xyz - vertex
+    lengths = np.linalg.norm(rays, axis=1)
+    valid = lengths > 0
+    good = np.zeros(len(xyz), dtype=bool)
+    angles = np.degrees(np.arccos(np.clip(rays[valid] @ (direction / norm) / lengths[valid], -1, 1)))
+    good[valid] = np.abs(angles - opening) <= half_width_deg
+    return opening, good
+
+
+def overlay_cones(ax, row, mapping_path, fit_frame, refractive_index, half_width_deg):
+    from scripts.plot_event import _event_display
+
+    # The standard mapping table supplies native WCSim PMT positions in cm.
+    table = np.loadtxt(mapping_path, usecols=(1, 2, 3, 4, 5), ndmin=2)
+    slot, channel = table[:, :2].astype(int).T
+    display_xy = _event_display().coordinates_eachChannel()
+    valid = (slot >= 0) & (slot < len(display_xy) // 19) & (channel >= 1) & (channel <= 19)
+    slot, channel, xyz = slot[valid], channel[valid], table[valid, 2:]
+    xy = display_xy[19 * slot + channel - 1]
+    dz = np.clip(float(row["truth_direction_z"]), -1., 1.)
+    phi = np.radians(float(row["truth_phi_deg"]))
+    transverse = np.sqrt(1 - dz**2)
+    hypotheses = [
+        ("Truth", "cyan", "*", np.array([float(row[f"truth_vertex_{k}_cm"]) for k in "xyz"]),
+         [transverse * np.cos(phi), transverse * np.sin(phi), dz],
+         float(row["pion_kinetic_energy_mev"])),
+    ]
+    fit_keys = ("fit_x", "fit_y", "fit_z", "fit_cx", "fit_cy", "fit_cz")
+    fit_energy = [float(row[k]) for k in ("fit_initial_kinetic_energy_mev", "fit_range_equivalent_ke_mev")
+                  if row.get(k) not in (None, "")]
+    ke = next((value for value in fit_energy if np.isfinite(value) and value > 0), np.nan)
+    if all(row.get(k) not in (None, "") for k in fit_keys):
+        vertex = np.array([float(row[k]) for k in fit_keys[:3]])
+        if fit_frame == "wcte":
+            vertex[1] -= WCTE_Y_OFFSET_MM
+        if np.isfinite(vertex).all():
+            hypotheses.append(("Fit", "lime", "s", vertex / 10,
+                               [float(row[k]) for k in fit_keys[3:]], ke))
+    notes = [] if len(hypotheses) == 2 else ["Fit: no finite fitted vertex/direction"]
+    for name, color, marker, vertex, direction, energy in hypotheses:
+        cone = cone_channels(xyz, vertex, direction, energy, refractive_index, half_width_deg)
+        if cone is None:
+            notes.append(f"{name}: no cone (missing parameters or below threshold)")
+            continue
+        opening, mask = cone
+        ax.scatter(*xy[mask].T, marker=marker, s=24, facecolors="none",
+                   edgecolors=color, linewidths=.8, zorder=4, label=f"{name}: {opening:.1f}°")
+    ax.set_xlabel(f"Point-source footprints: PMT centers within ±{half_width_deg:g}°; n={refractive_index:g}"
+                  + ("\n" + "; ".join(notes) if notes else ""), color="white", fontsize=8)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc="upper left", fontsize=8, facecolor="black", labelcolor="white")
+
+
+def draw_standard_event(row, ids, charge, output, mapping_path, pmt_id_offset, cone_options=None):
     """Use the same detector display and PMT conventions as the LF notebook."""
     import matplotlib.pyplot as plt
     from scripts.plot_event import load_wcsim_to_wcte_mapping, plot_event
@@ -49,15 +117,19 @@ def draw_standard_event(row, ids, charge, output, mapping_path, pmt_id_offset):
         raise ValueError(f"PMT tubes missing or invalid in display mapping: {invalid[:10]}")
     if len({mapping[int(tube)] for tube in tubes}) != len(tubes):
         raise ValueError("Multiple hit tubes map to the same display PMT")
-    fig, _ = plot_event(np.column_stack((ids, charge)), pmt_id_mode="wcsim",
+    fig, ax = plot_event(np.column_stack((ids, charge)), pmt_id_mode="wcsim",
                         mapping_path=mapping_path, pmt_id_offset=pmt_id_offset,
                         quantity="charge", color_label="Summed skim charge", show=False)
     try:
         index = int(row["fit_input_event_index"])
         fig.suptitle(f"Original entry {row['event_index']} | skim entry {index} | "
                      f"true KE {float(row['pion_kinetic_energy_mev']):.1f} MeV | "
-                     f"true direction z {float(row['truth_direction_z']):+.2f}")
-        fig.savefig(output / f"pion_skim_{index:04d}_wcte.png", dpi=150, bbox_inches="tight")
+                     f"true direction z {float(row['truth_direction_z']):+.2f}", color="white")
+        suffix = "wcte"
+        if cone_options is not None:
+            overlay_cones(ax, row, mapping_path, *cone_options)
+            suffix = "wcte_cones"
+        fig.savefig(output / f"pion_skim_{index:04d}_{suffix}.png", dpi=150, bbox_inches="tight")
     finally:
         plt.close(fig)
 
@@ -146,12 +218,20 @@ def main():
                         help="Geometry for optional --truth-angle-diagnostics only")
     parser.add_argument("--truth-angle-diagnostics", action="store_true",
                         help="Also render the custom 3D and truth-angle diagnostics")
+    parser.add_argument("--cone-overlay", action="store_true", help="Overlay truth and fitted cone footprints")
+    parser.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte",
+                        help="Coordinate frame of saved fitted vertex (in mm)")
+    parser.add_argument("--cone-index", type=float, default=1.333)
+    parser.add_argument("--cone-half-width-deg", type=float, default=5.)
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--skim-entry", type=int, nargs="+", help="Specific skim indices instead of automatic examples")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     if args.truth_angle_diagnostics and args.geofile is None:
         parser.error("--truth-angle-diagnostics requires --geofile")
+    if not (np.isfinite(args.cone_index) and args.cone_index > 1
+            and 0 < args.cone_half_width_deg <= 90):
+        parser.error("cone-index must exceed 1 and cone-half-width-deg must be in (0, 90]")
     with args.postfit_csv.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     if args.skim_entry is None:
@@ -176,7 +256,9 @@ def main():
         if (len(pmt) != int(row["prompt_digits"]) or len(np.unique(pmt)) != int(row["prompt_pmts"])
                 or not np.isclose(charge.sum(), float(row["prompt_charge"]))):
             raise ValueError(f"Skim entry {i} does not match the post-fit CSV")
-        draw_standard_event(row, pmt, charge, args.output_dir, args.mapping_file, args.npz_tube_offset)
+        options = (args.fit_frame, args.cone_index, args.cone_half_width_deg) if args.cone_overlay else None
+        draw_standard_event(row, pmt, charge, args.output_dir, args.mapping_file,
+                            args.npz_tube_offset, options)
         if args.truth_angle_diagnostics:
             draw_event(row, table[:, 1:], positions, pmt, charge, time, args.output_dir)
         print(f"Displayed skim {i} (original entry {row['event_index']})")
