@@ -40,8 +40,8 @@ def beam_angles(rays):
             np.clip(rays[:, 2] / np.linalg.norm(rays, axis=1), -1, 1))
 
 
-def cone_channels(xyz, vertex, direction, kinetic_energy, refractive_index, half_width_deg):
-    """Find PMT centers within an angular band of the point-source cone."""
+def cone_rays(direction, kinetic_energy, refractive_index):
+    """Sample the initial Cherenkov cone as unit rays."""
     direction = np.asarray(direction, dtype=float)
     norm = np.linalg.norm(direction)
     if not np.isfinite(norm) or norm == 0 or not np.isfinite(kinetic_energy) or kinetic_energy <= 0:
@@ -50,31 +50,88 @@ def cone_channels(xyz, vertex, direction, kinetic_energy, refractive_index, half
     beta = np.sqrt(1 - gamma**-2)
     if refractive_index * beta <= 1:
         return None
-    opening = np.degrees(np.arccos(1 / (refractive_index * beta)))
-    rays = xyz - vertex
-    lengths = np.linalg.norm(rays, axis=1)
-    valid = lengths > 0
-    good = np.zeros(len(xyz), dtype=bool)
-    angles = np.degrees(np.arccos(np.clip(rays[valid] @ (direction / norm) / lengths[valid], -1, 1)))
-    good[valid] = np.abs(angles - opening) <= half_width_deg
-    return opening, good
+    opening = np.arccos(1 / (refractive_index * beta))
+    axis = direction / norm
+    u = np.cross(axis, np.eye(3)[np.argmin(np.abs(axis))])
+    u /= np.linalg.norm(u)
+    v = np.cross(axis, u)
+    phi = np.linspace(0, 2 * np.pi, 1441)
+    rays = np.cos(opening) * axis + np.sin(opening) * (
+        np.cos(phi)[:, None] * u + np.sin(phi)[:, None] * v)
+    return np.degrees(opening), rays
 
 
-def overlay_cones(ax, row, mapping_path, fit_frame, refractive_index, half_width_deg):
+def cylinder_intersections(vertex, rays, radius, bottom, top):
+    """First positive intersection on a closed cylinder around native +y."""
+    vxz = vertex[[0, 2]]
+    rxz = rays[:, [0, 2]]
+    a = np.sum(rxz**2, axis=1)
+    b = rxz @ vxz
+    disc = b*b - a * (vxz @ vxz - radius**2)
+    root = np.sqrt(np.maximum(disc, 0))
+    candidates = []
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for delta in (-root, root):
+            t = (-b + delta) / a
+            y = vertex[1] + t * rays[:, 1]
+            candidates.append(np.where((a > 0) & (disc >= 0) & (t > 0)
+                                       & (y >= bottom) & (y <= top), t, np.inf))
+        for y in (bottom, top):
+            t = (y - vertex[1]) / rays[:, 1]
+            r2 = np.sum((vxz + t[:, None] * rxz)**2, axis=1)
+            candidates.append(np.where((t > 0) & (r2 <= radius**2), t, np.inf))
+    candidates = np.array(candidates)
+    best = np.argmin(candidates, axis=0)
+    t = candidates[best, np.arange(len(rays))]
+    surface = np.where(np.isfinite(t), np.maximum(best - 1, 0), -1)
+    return vertex + np.where(np.isfinite(t), t, np.nan)[:, None] * rays, surface
+
+
+def project_cone(vertex, rays, mapping_path, layout):
+    """Project the idealized wall through the standard display's module anchors."""
+    table = np.loadtxt(mapping_path, usecols=(1, 2, 3, 4, 5, 7), ndmin=2)
+    centers = table[table[:, 1] == 1]
+    xy = layout[centers[:, 0].astype(int), 1:3]
+    xyz, normal_y = centers[:, 2:5], centers[:, 5]
+    barrel = np.abs(normal_y) < .5
+    caps = (normal_y > .5, normal_y < -.5)
+    radius = np.median(np.linalg.norm(xyz[barrel][:, [0, 2]], axis=1))
+    bottom, top = (np.median(xyz[mask, 1]) for mask in caps)
+    points, surface = cylinder_intersections(vertex, rays, radius, bottom, top)
+    out = np.full((len(points), 2), np.nan)
+
+    def azimuth(p):
+        return np.arctan2(p[:, 0], p[:, 2])
+
+    row = barrel & (xy[:, 1] == np.min(xy[barrel, 1]))
+    order = np.argsort(xy[row, 0])
+    angles = np.unwrap(azimuth(xyz[row])[order])
+    x = xy[row, 0][order]
+    slope, intercept = np.polyfit(angles, x, 1)
+    period = abs(slope) * 2 * np.pi
+    seam = x[0] - .5
+    mask = surface == 0
+    out[mask, 0] = seam + (slope * azimuth(points[mask]) + intercept - seam) % period
+    out[mask, 1] = np.polyval(np.polyfit(xyz[barrel, 1], xy[barrel, 1], 1), points[mask, 1])
+    for i, cap in enumerate(caps, 1):
+        def affine(p):
+            return np.column_stack((p[:, 0], p[:, 2], np.ones(len(p))))
+        transform = np.linalg.lstsq(affine(xyz[cap]), xy[cap], rcond=None)[0]
+        out[surface == i] = affine(points[surface == i]) @ transform
+    breaks = np.flatnonzero((surface[1:] != surface[:-1])
+                            | (np.abs(np.diff(out[:, 0])) > period / 2)) + 1
+    return [segment for segment in np.split(out, breaks) if len(segment) >= 2 and np.isfinite(segment).all()]
+
+
+def overlay_cones(ax, row, mapping_path, fit_frame, refractive_index):
     from scripts.plot_event import _event_display
 
-    # The standard mapping table supplies native WCSim PMT positions in cm.
-    table = np.loadtxt(mapping_path, usecols=(1, 2, 3, 4, 5), ndmin=2)
-    slot, channel = table[:, :2].astype(int).T
-    display_xy = _event_display().coordinates_eachChannel()
-    valid = (slot >= 0) & (slot < len(display_xy) // 19) & (channel >= 1) & (channel <= 19)
-    slot, channel, xyz = slot[valid], channel[valid], table[valid, 2:]
-    xy = display_xy[19 * slot + channel - 1]
+    layout = _event_display().mPMT_2D_projection
     dz = np.clip(float(row["truth_direction_z"]), -1., 1.)
     phi = np.radians(float(row["truth_phi_deg"]))
     transverse = np.sqrt(1 - dz**2)
     hypotheses = [
-        ("Truth", "cyan", "*", np.array([float(row[f"truth_vertex_{k}_cm"]) for k in "xyz"]),
+        ("Truth", "cyan", "-", np.array([float(row[f"truth_vertex_{k}_cm"]) for k in "xyz"]),
          [transverse * np.cos(phi), transverse * np.sin(phi), dz],
          float(row["pion_kinetic_energy_mev"])),
     ]
@@ -87,18 +144,22 @@ def overlay_cones(ax, row, mapping_path, fit_frame, refractive_index, half_width
         if fit_frame == "wcte":
             vertex[1] -= WCTE_Y_OFFSET_MM
         if np.isfinite(vertex).all():
-            hypotheses.append(("Fit", "lime", "s", vertex / 10,
+            hypotheses.append(("Fit", "lime", "--", vertex / 10,
                                [float(row[k]) for k in fit_keys[3:]], ke))
     notes = [] if len(hypotheses) == 2 else ["Fit: no finite fitted vertex/direction"]
-    for name, color, marker, vertex, direction, energy in hypotheses:
-        cone = cone_channels(xyz, vertex, direction, energy, refractive_index, half_width_deg)
+    for name, color, linestyle, vertex, direction, energy in hypotheses:
+        cone = cone_rays(direction, energy, refractive_index)
         if cone is None:
             notes.append(f"{name}: no cone (missing parameters or below threshold)")
             continue
-        opening, mask = cone
-        ax.scatter(*xy[mask].T, marker=marker, s=24, facecolors="none",
-                   edgecolors=color, linewidths=.8, zorder=4, label=f"{name}: {opening:.1f}°")
-    ax.set_xlabel(f"Point-source footprints: PMT centers within ±{half_width_deg:g}°; n={refractive_index:g}"
+        opening, rays = cone
+        segments = project_cone(vertex, rays, mapping_path, layout)
+        if not segments:
+            notes.append(f"{name}: no wall intersection")
+        for i, segment in enumerate(segments):
+            ax.plot(*segment.T, linestyle=linestyle, color=color, lw=.85, alpha=.85,
+                    label=f"{name}: {opening:.1f}°" if i == 0 else None)
+    ax.set_xlabel(f"Initial cone on idealized cylinder and endcaps; n={refractive_index:g}"
                   + ("\n" + "; ".join(notes) if notes else ""), color="white", fontsize=8)
     if ax.get_legend_handles_labels()[0]:
         ax.legend(loc="upper left", fontsize=8, facecolor="black", labelcolor="white")
@@ -222,16 +283,14 @@ def main():
     parser.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte",
                         help="Coordinate frame of saved fitted vertex (in mm)")
     parser.add_argument("--cone-index", type=float, default=1.333)
-    parser.add_argument("--cone-half-width-deg", type=float, default=5.)
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--skim-entry", type=int, nargs="+", help="Specific skim indices instead of automatic examples")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     if args.truth_angle_diagnostics and args.geofile is None:
         parser.error("--truth-angle-diagnostics requires --geofile")
-    if not (np.isfinite(args.cone_index) and args.cone_index > 1
-            and 0 < args.cone_half_width_deg <= 90):
-        parser.error("cone-index must exceed 1 and cone-half-width-deg must be in (0, 90]")
+    if not (np.isfinite(args.cone_index) and args.cone_index > 1):
+        parser.error("cone-index must be finite and exceed 1")
     with args.postfit_csv.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     if args.skim_entry is None:
@@ -256,7 +315,7 @@ def main():
         if (len(pmt) != int(row["prompt_digits"]) or len(np.unique(pmt)) != int(row["prompt_pmts"])
                 or not np.isclose(charge.sum(), float(row["prompt_charge"]))):
             raise ValueError(f"Skim entry {i} does not match the post-fit CSV")
-        options = (args.fit_frame, args.cone_index, args.cone_half_width_deg) if args.cone_overlay else None
+        options = (args.fit_frame, args.cone_index) if args.cone_overlay else None
         draw_standard_event(row, pmt, charge, args.output_dir, args.mapping_file,
                             args.npz_tube_offset, options)
         if args.truth_angle_diagnostics:
