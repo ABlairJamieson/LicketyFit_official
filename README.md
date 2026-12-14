@@ -373,6 +373,11 @@ ROOT comparisons, `--time-mode trigger-plus` can require that metadata.
 Trusted DataTools NPZ input also works with the matching `--geofile`; missing
 trigger metadata is recorded in the summary.
 
+To retain only the early part of the same burst used by the 50 ns study,
+use `--prompt-anchor densest --anchor-search-ns 50 --prompt-ns 20`.
+The anchor search still uses 50 ns; the exported hit selection uses 20 ns
+from that same start. This arrival-time cut does not identify direct photons.
+
 `event_topology.csv` contains one row per scanned event, including rejected
 events. `summary.json` gives the cut flow; `topology_*.png` compares normalized
 distributions and `ring_correlations.png` shows the joint distributions.

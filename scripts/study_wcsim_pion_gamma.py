@@ -154,7 +154,8 @@ def cone_metrics(rays):
 
 
 def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timing=None,
-            clock_hist=None, prompt_anchor="densest", vertex_bounds=None, fit_hits=None):
+            clock_hist=None, prompt_anchor="densest", vertex_bounds=None, fit_hits=None,
+            anchor_search_ns=None):
     """Apply the inclusive-event charge prefilter, then measure prompt hits."""
     ids = np.asarray(event["digi_hit_pmt"], dtype=int).reshape(-1)
     charge = np.asarray(event["digi_hit_charge"], dtype=float).reshape(-1)
@@ -178,8 +179,9 @@ def measure(event, xyz, geometry, vertex, charge_max, prompt_ns, time_mode, timi
     eligible = np.flatnonzero(valid)
     first_time = float(times[eligible].min())
     relative_times = times[eligible] - first_time
+    search_ns = prompt_ns if anchor_search_ns is None else anchor_search_ns
     burst = _best_window(times[eligible], ids[eligible], charge[eligible],
-                         np.nextafter(prompt_ns, 0))
+                         np.nextafter(search_ns, 0))
     start = burst.start_ns if prompt_anchor == "densest" else first_time
     elapsed = times[eligible] - start
     keep = eligible[(elapsed >= 0) & (elapsed < prompt_ns)]
@@ -470,6 +472,9 @@ def main():
                         metavar=("X", "Y", "Z"), help="Common nominal vertex in WCSim coordinates")
     parser.add_argument("--charge-max", type=float, default=1500)
     parser.add_argument("--prompt-ns", type=float, default=50)
+    parser.add_argument("--anchor-search-ns", type=float,
+                        help="Find the densest burst with this width, then retain only "
+                             "the first --prompt-ns from its start (default: same width)")
     parser.add_argument("--free-vertex", action="store_true",
                         help="Also fit a movable vertex from the best of three longitudinal seeds")
     parser.add_argument("--prompt-anchor", choices=("densest", "first-hit"), default="densest",
@@ -490,6 +495,11 @@ def main():
     if (not np.isfinite([*args.vertex_cm, args.charge_max, args.prompt_ns]).all()
             or min(args.charge_max, args.prompt_ns, args.max_events_per_file) <= 0):
         parser.error("vertex must be finite and charge, time and event limits must be positive")
+    if args.anchor_search_ns is not None and (
+        args.prompt_anchor != "densest" or not np.isfinite(args.anchor_search_ns)
+        or args.anchor_search_ns < args.prompt_ns
+    ):
+        parser.error("--anchor-search-ns requires the densest anchor and a finite width >= --prompt-ns")
     samples = {"pi+": args.pi_plus, "pi-": args.pi_minus, "gamma": args.gamma}
     if not any(samples.values()):
         parser.error("supply at least one sample with --pi-plus, --pi-minus, or --gamma")
@@ -540,7 +550,7 @@ def main():
                                   args.charge_max, args.prompt_ns, args.time_mode, timing,
                                   clocks.setdefault(group, {}), prompt_anchor=args.prompt_anchor,
                                   vertex_bounds=vertex_bounds if xyz is None else None,
-                                  fit_hits=fit_hits)
+                                  fit_hits=fit_hits, anchor_search_ns=args.anchor_search_ns)
                 except ValueError as exc:
                     raise ValueError(f"{path}, entry {entry}: {exc}") from exc
                 if fit_hits and row["status"] == "prompt":
@@ -574,7 +584,9 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     summary = {"vertex_wcsim_cm": args.vertex_cm, "charge_max_exclusive": args.charge_max,
-               "prompt_window_ns": args.prompt_ns, "time_mode_requested": args.time_mode,
+               "prompt_window_ns": args.prompt_ns,
+               "anchor_search_ns": args.anchor_search_ns or args.prompt_ns,
+               "time_mode_requested": args.time_mode,
                "prompt_anchor": args.prompt_anchor,
                "free_vertex_seeds_cm": VERTEX_SEEDS_CM if args.free_vertex else None,
                "free_vertex_status": dict(Counter(r.get("free_ring_status", "not_attempted") for r in rows))

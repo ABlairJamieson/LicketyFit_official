@@ -76,6 +76,21 @@ def test_prefilter_precedes_prompt_cut_and_trigger_offsets_are_applied_once():
     assert selected["prompt_charge"] == 500
 
 
+def test_tight_window_keeps_the_original_burst_start():
+    event = dict(digi_hit_pmt=[0, 1, 2, 3, 4, 5], digi_hit_charge=[1] * 6,
+                 digi_hit_time=[100, 115, 120, 135, 136, 137])
+    geometry = {i: np.array([1, i, 0]) for i in range(6)}
+    exported = {}
+    tight = measure(event, None, geometry, np.zeros(3), 1500, 20, "raw",
+                    fit_hits=exported, anchor_search_ns=50)
+    assert tight["prompt_start_ns"] == 100
+    assert tight["densest_window_pmts"] == 6
+    assert tight["prompt_pmts"] == 2
+    np.testing.assert_array_equal(exported["digi_hit_time"], [0, 15])
+    moved = measure(event, None, geometry, np.zeros(3), 1500, 20, "raw")
+    assert moved["prompt_start_ns"] == 120
+
+
 def test_three_sample_pilot_writes_cutflow_and_plots(tmp_path, monkeypatch):
     source = tmp_path / "digits.npz"
     np.savez(source, digi_hit_pmt=[[0, 1, 2, 3], [0, 1, 2, 3]],
