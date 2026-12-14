@@ -1,4 +1,25 @@
-from scripts.display_pion_photon_truth import inspect_event, render, timing_diagnostic
+import numpy as np
+
+from scripts.display_pion_photon_truth import (
+    composite_sources, inspect_event, render, render_composite, timing_diagnostic,
+)
+
+
+def test_composite_ranking_and_render(tmp_path):
+    event = dict(track_id=[1, 2], track_pid=[211, 11], track_flag=[0, 0],
+                 track_energy=[400, 30], track_dir=[[0, 0, -1], [0, 0, 1]],
+                 track_start_position=[[0, 0, 0], [0, 0, 0]],
+                 true_hit_pmt=np.array([1842, 1842, 1841, 1841]),
+                 true_hit_parent=np.array([2, 2, 1, 99]))
+    keep = np.ones(4, dtype=bool)
+    _, votes, _, ranked = composite_sources(event, keep, "photons")
+    assert ranked == [2, 1]
+    assert votes[1841] == {1: 1, None: 1}
+    assert composite_sources(event, keep, "energy")[3] == [1, 2]
+    import matplotlib
+    matplotlib.use("Agg")
+    render_composite(411, event, tmp_path, DEFAULT_MAPPING_PATH, 1, None, "photons")
+    assert (tmp_path / "entry_411_photon_composite.png").stat().st_size > 0
 
 
 def test_timing_check_uses_trigger_adjusted_digit_clock():

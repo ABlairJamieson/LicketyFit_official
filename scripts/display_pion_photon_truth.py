@@ -214,6 +214,110 @@ def plot_timing(entry, diagnostic, width, out):
     plt.close(fig)
 
 
+def composite_sources(event, keep, rank):
+    """Rank emitting tracks and retain unknown ancestry in PMT voting."""
+    mass = {11: .510999, 13: 105.6584, 211: 139.57039,
+            321: 493.677, 2212: 938.272, 1000010020: 1875.613}
+    ids = np.asarray(event["track_id"], dtype=int)
+    repeats = Counter(ids)
+    tracks = {}
+    for j, track in enumerate(ids):
+        if track <= 0 or repeats[track] != 1 or event["track_flag"][j] != 0 or event["track_pid"][j] == 0:
+            continue
+        pid = int(event["track_pid"][j])
+        m = mass.get(abs(pid))
+        ke = float(event["track_energy"][j]) - m if m is not None and "track_energy" in event else np.nan
+        tracks[int(track)] = (j, pid, m, ke)
+    votes = {}
+    totals = Counter()
+    for pmt, parent in zip(event["true_hit_pmt"][keep], event["true_hit_parent"][keep]):
+        source = int(parent) if parent in tracks else None
+        votes.setdefault(int(pmt), Counter())[source] += 1
+        if source is not None:
+            totals[source] += 1
+    def order(track):
+        ke = tracks[track][3]
+        return (-ke if rank == "energy" and np.isfinite(ke) else
+                np.inf if rank == "energy" else -totals[track], -totals[track], track)
+    return tracks, votes, totals, sorted(totals, key=order)[:5]
+
+
+def render_composite(entry, event, out, mapping_path, offset, window, rank):
+    import matplotlib.pyplot as plt
+    from scripts.plot_event import _event_display, load_wcsim_to_wcte_mapping, plot_event
+    from scripts.display_pion_skim import cone_rays, project_cone
+    from LicketyFit.TimeClustering import event_hit_times
+
+    keep = np.ones(len(event["true_hit_pmt"]), dtype=bool)
+    gate_label = "all times"
+    if window is not None:
+        start, width, shift, clock = window
+        dt = np.asarray(event["true_hit_time"], dtype=float) + shift - start
+        keep = (dt >= 0) & (dt < width)
+        gate_label = f"first {width:g} ns of recorded burst"
+    tracks, votes, totals, ranked = composite_sources(event, keep, rank)
+    colors = dict(zip(ranked, ("cyan", "#ff8050", "#65ee60", "#f77bff", "#ffff60")))
+    mapping = load_wcsim_to_wcte_mapping(mapping_path)
+    hits = [(p, sum(count.values())) for p, count in votes.items()
+            if (channel := mapping.get(p + offset)) is not None
+            and 0 <= channel // 100 < 106 and channel % 100 < 19]
+    if not hits:
+        print(f"Entry {entry}: no mapped photons for composite ({gate_label})")
+        return
+    fig, ax = plot_event(np.array(hits), quantity="charge", pmt_id_mode="wcsim",
+                        mapping_path=mapping_path, pmt_id_offset=offset, show=False,
+                        color_label="Detected truth photons / PMT")
+    display = _event_display()
+    coords = display.coordinates_eachChannel()
+    charged = None
+    if {"digi_hit_charge", "digi_hit_pmt"} <= event.keys():
+        charge = np.asarray(event["digi_hit_charge"], dtype=float)
+        digit_keep = np.isfinite(charge) & (charge > 0)
+        if window is not None:
+            times, _ = event_hit_times(event, "trigger-plus" if clock == "trigger_plus" else "raw")
+            dt = times - start
+            digit_keep &= (dt >= 0) & (dt < width)
+        charged = set(np.asarray(event["digi_hit_pmt"])[digit_keep])
+    outlines = {}
+    for pmt in sorted(votes if charged is None else charged):
+        channel = mapping.get(pmt + offset)
+        if channel is None or not (0 <= channel // 100 < len(coords) // 19 and channel % 100 < 19):
+            continue
+        count = votes.get(pmt, {})
+        maximum = max(count.values(), default=0)
+        leaders = [track for track, value in count.items() if value == maximum]
+        winner = leaders[0] if len(leaders) == 1 else None
+        outlines.setdefault(colors.get(winner, ".65"), []).append(coords[19 * (channel // 100) + channel % 100])
+    for color, xy in outlines.items():
+        ax.scatter(*np.asarray(xy).T, s=19, facecolors="none", edgecolors=color,
+                   linewidths=.65, zorder=4)
+    for track in ranked:
+        j, pid, mass, ke = tracks[track]
+        color = colors[track]
+        cone = None
+        if mass is not None and {"track_dir", "track_start_position"} <= event.keys():
+            cone = cone_rays(event["track_dir"][j], ke, 1.333, mass_mev=mass)
+        segments = []
+        if cone is not None:
+            vertex = np.asarray(event["track_start_position"][j], dtype=float)
+            if vertex.shape == (3,) and np.isfinite(vertex).all():
+                segments = project_cone(vertex, cone[1], mapping_path, display.mPMT_2D_projection)
+        for segment in segments:
+            ax.plot(*segment.T, color=color, lw=.65, alpha=.8)
+        name = PARTICLES.get(pid, f"PDG {pid}").replace("_", " ")
+        energy = f", KE {ke:.1f} MeV" if np.isfinite(ke) else ""
+        ax.plot([], [], color=color, marker="o", markerfacecolor="none", lw=.65,
+                label=f"{name} #{track}: {totals[track]} photons{energy}" + ("" if segments else " (no cone)"))
+    ax.plot([], [], color=".65", marker="o", markerfacecolor="none", ls="none",
+            label="Other, unknown, tied, or no truth photons")
+    ax.legend(loc="upper center", bbox_to_anchor=(.5, -.10), fontsize=7, ncol=2,
+              facecolor="black", labelcolor="white")
+    fig.suptitle(f"Original entry {entry} | {gate_label} | tracks ranked by {rank}\n"
+                 "Circles: most truth photons, not digit charge; lines: initial cones", color="white")
+    fig.savefig(out / f"entry_{entry}_photon_composite.png", dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main():
     from scripts.plot_event import DEFAULT_MAPPING_PATH
 
@@ -225,6 +329,8 @@ def main():
     parser.add_argument("--mapping-file", type=Path, default=DEFAULT_MAPPING_PATH)
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--composite", action="store_true")
+    parser.add_argument("--rank-tracks", choices=("photons", "energy"), default="photons")
     parser.add_argument("--prompt-csv", type=Path, help="Matching topology CSV for timing diagnostics")
     parser.add_argument("--truth-time-offset-ns", type=float, default=0.)
     args = parser.parse_args()
@@ -232,6 +338,8 @@ def main():
         parser.error("--top-tracks must be nonnegative")
     fields = (*TRACK_FIELDS, *PHOTON_FIELDS, "pid", "direction", "track_dir",
               "track_start_position", "track_stop_position")
+    if args.composite:
+        fields += ("track_energy", "digi_hit_pmt", "digi_hit_charge")
     windows = {}
     if args.prompt_csv:
         if not np.isfinite(args.truth_time_offset_ns):
@@ -249,7 +357,7 @@ def main():
             parser.error("Need matching prompt rows and a valid window width for all requested entries")
         timing_fields = ("true_hit_time", "digi_hit_time", "digi_hit_charge", "digi_hit_pmt",
                          "digi_hit_trigger", "trigger_time")
-        fields += timing_fields
+        fields = tuple(dict.fromkeys((*fields, *timing_fields)))
     events = {entry: {} for entry in args.entries}
     with np.load(args.npz, allow_pickle=True) as archive:
         available = set(archive.files)
@@ -273,6 +381,15 @@ def main():
         labels = [] if args.prompt_csv else None
         result, maps = inspect_event(event, top_tracks=args.top_tracks, photon_labels=labels)
         render(entry, maps, args.output_dir, args.mapping_file, args.npz_tube_offset, result)
+        if args.composite:
+            if set((*TRACK_FIELDS, *PHOTON_FIELDS)) <= event.keys():
+                window = ((float(windows[entry]["prompt_start_ns"]), width, args.truth_time_offset_ns,
+                           windows[entry]["time_mode"])
+                          if args.prompt_csv else None)
+                render_composite(entry, event, args.output_dir, args.mapping_file,
+                                 args.npz_tube_offset, window, args.rank_tracks)
+            else:
+                print(f"Entry {entry}: missing track or photon fields for composite")
         if args.prompt_csv:
             row = windows[entry]
             diagnostic = timing_diagnostic(event, labels, float(row["prompt_start_ns"]),

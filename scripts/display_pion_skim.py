@@ -40,13 +40,13 @@ def beam_angles(rays):
             np.clip(rays[:, 2] / np.linalg.norm(rays, axis=1), -1, 1))
 
 
-def cone_rays(direction, kinetic_energy, refractive_index):
+def cone_rays(direction, kinetic_energy, refractive_index, mass_mev=PION_MASS_MEV):
     """Sample the initial Cherenkov cone as unit rays."""
     direction = np.asarray(direction, dtype=float)
     norm = np.linalg.norm(direction)
     if not np.isfinite(norm) or norm == 0 or not np.isfinite(kinetic_energy) or kinetic_energy <= 0:
         return None
-    gamma = 1 + kinetic_energy / PION_MASS_MEV
+    gamma = 1 + kinetic_energy / mass_mev
     beta = np.sqrt(1 - gamma**-2)
     if refractive_index * beta <= 1:
         return None
