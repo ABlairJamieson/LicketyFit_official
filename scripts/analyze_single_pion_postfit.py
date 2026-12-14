@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare existing WCSim fits before and after an exactly-one-charged-pion cut."""
+"""Compare existing fits before and after an exactly-one-above-threshold pion cut."""
 
 import argparse
 import csv
@@ -14,7 +14,7 @@ def read_rows(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('postfit', type=Path, help='postfit_events.csv')
-    parser.add_argument('truth', type=Path, help='event_topologies.csv from study_truth_topologies.py')
+    parser.add_argument('truth', type=Path, help='pion_light_events.csv from study_pion_light_truth.py')
     parser.add_argument('--output-dir', required=True, type=Path)
     args = parser.parse_args()
     settings = json.loads(args.postfit.with_name('summary.json').read_text(encoding='utf-8'))
@@ -23,8 +23,12 @@ def main():
     truth = {int(r['event_index']): r for r in truth_rows}
     if len(truth) != len(truth_rows):
         parser.error('Truth table contains duplicate entries; use a single original NPZ.')
-    if {Path(r['input_file']).name for r in rows} != {Path(r['input_file']).name for r in truth_rows}:
+    truth_settings = json.loads(args.truth.with_name('summary.json').read_text(encoding='utf-8'))
+    if {Path(r['input_file']).name for r in rows} != {Path(truth_settings['source']).name}:
         parser.error('Post-fit and truth tables must refer to the same single original NPZ.')
+    if not truth_rows or 'pion_above_threshold' not in truth_rows[0]:
+        parser.error('Use pion_light_events.csv from the all-times pion light truth study.')
+    eligible = {index for index, row in truth.items() if int(row['pion_above_threshold']) == 1}
     baseline, one_pion = [], []
     for row in rows:
         if row['pass_cuts'] != 'True':
@@ -35,11 +39,11 @@ def main():
         if index not in truth:
             parser.error(f'Missing truth for original entry {index}.')
         baseline.append(row)
-        if int(truth[index]['primary_pid']) == 211 and int(truth[index]['n_charged_pion_tracks']) == 1:
+        if index in eligible:
             one_pion.append(row)
 
-    counts = {}
-    for label, subset in [('baseline', baseline), ('one_charged_pion', one_pion)]:
+    counts = dict(truth_events=len(truth), truth_exactly_one_above_threshold=len(eligible))
+    for label, subset in [('baseline', baseline), ('one_pion_above_threshold', one_pion)]:
         accepted = sum(r['fit_accepted'] for r in subset)
         counts[label] = dict(events=len(subset), accepted=accepted,
                              acceptance=accepted / len(subset) if subset else None)
