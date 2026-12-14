@@ -4,6 +4,7 @@
 import argparse
 import csv
 import json
+import random
 from pathlib import Path
 
 def read_rows(path):
@@ -56,6 +57,10 @@ def main():
                                 settings['prompt_window_ns'], settings['min_prompt_pmts'],
                                 settings.get('pion_ke_min_exclusive_mev'))
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    accepted_entries = sorted({int(row['event_index']) for row in one_pion if row['fit_accepted']})
+    display_entries = sorted(random.Random(42).sample(accepted_entries, min(20, len(accepted_entries))))
+    (args.output_dir / 'display_entries.txt').write_text(
+        ''.join(f'{entry}\n' for entry in display_entries), encoding='utf-8')
     report = json.dumps(counts, indent=2)
     (args.output_dir / 'summary.json').write_text(report + '\n', encoding='utf-8')
     print(report)
