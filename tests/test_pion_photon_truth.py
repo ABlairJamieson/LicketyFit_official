@@ -1,4 +1,15 @@
-from scripts.display_pion_photon_truth import inspect_event, render
+from scripts.display_pion_photon_truth import inspect_event, render, timing_diagnostic
+
+
+def test_timing_check_uses_trigger_adjusted_digit_clock():
+    event = dict(digi_hit_pmt=[1, 2], digi_hit_time=[5, 10], digi_hit_charge=[1, 1],
+                 digi_hit_trigger=[0, 0], trigger_time=[100],
+                 true_hit_pmt=[1, 2], true_hit_time=[104, 140])
+    status, residual, groups = timing_diagnostic(
+        event, ["primary_pion", "muon_decay_compatible"], 105, 20, "trigger_plus", 0)
+    assert residual.tolist() == [1, -30]
+    assert status["matched_within_3_ns"] == 1
+    assert groups["muon_decay_compatible"].tolist() == [35]
 from scripts.plot_event import DEFAULT_MAPPING_PATH
 
 

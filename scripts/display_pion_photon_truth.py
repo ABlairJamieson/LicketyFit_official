@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+import csv
 import json
 from pathlib import Path
 import sys
@@ -30,7 +31,7 @@ PARTICLES = {11: "electron", -11: "positron", 13: "mu_minus", -13: "mu_plus",
              211: "pi_plus", -211: "pi_minus", 22: "gamma", 2212: "proton"}
 
 
-def inspect_event(event, top_tracks=0):
+def inspect_event(event, top_tracks=0, photon_labels=None):
     """Resolve the primary by track record, never by pion PDG alone."""
     report = {}
     event_dir = unit(event.get("direction"))
@@ -96,6 +97,11 @@ def inspect_event(event, top_tracks=0):
             else:
                 label = "unclassified"
             maps[label][int(pmt)] += 1
+            if photon_labels is not None:
+                timing_label = label
+                if label == "secondaries" and (track[2], track[0]) in {(11, 13), (-11, -13)}:
+                    timing_label = "muon_decay_compatible"
+                photon_labels.append(timing_label)
             if label == "secondaries":
                 by_pid.setdefault(track[2], Counter())[int(pmt)] += 1
                 by_track.setdefault(int(parent), Counter())[int(pmt)] += 1
@@ -146,6 +152,68 @@ def render(entry, maps, out, mapping_path, offset, report):
         plt.close(fig)
 
 
+def timing_diagnostic(event, labels, start, width, mode, offset):
+    from LicketyFit.TimeClustering import event_hit_times
+
+    times, _ = event_hit_times(event, "trigger-plus" if mode == "trigger_plus" else "raw")
+    digits = np.asarray(event["digi_hit_pmt"]).reshape(-1)
+    charge = np.asarray(event["digi_hit_charge"]).reshape(-1)
+    photon_pmts = np.asarray(event["true_hit_pmt"]).reshape(-1)
+    photon_times = np.asarray(event["true_hit_time"], dtype=float).reshape(-1) + offset
+    if len(photon_times) != len(photon_pmts):
+        raise ValueError("Truth time and PMT arrays are not aligned")
+    good = np.isfinite(times) & np.isfinite(charge) & (charge > 0)
+    relative = times - start
+    prompt = good & (relative >= 0) & (relative < width)
+    # Compare the earliest digit in the selected burst to the nearest truth
+    # photon on that PMT, without requiring truth to be in the window.
+    first, truth = {}, {}
+    for pmt, t in zip(digits[prompt], times[prompt]):
+        first[pmt] = min(t, first.get(pmt, np.inf))
+    for pmt, t in zip(photon_pmts, photon_times):
+        if pmt in first and np.isfinite(t):
+            truth.setdefault(pmt, []).append(t)
+    residual = np.array([first[pmt] - min(values, key=lambda t: abs(t - first[pmt]))
+                         for pmt, values in truth.items()])
+    summary = dict(prompt_digit_pmts=len(first), with_truth_on_same_pmt=len(residual),
+                   matched_within_3_ns=int(np.count_nonzero(np.abs(residual) <= 3)),
+                   median_digit_minus_nearest_truth_ns=float(np.median(residual)) if residual.size else None,
+                   median_abs_nearest_residual_ns=float(np.median(np.abs(residual))) if residual.size else None)
+    groups = {name: photon_times[np.asarray(labels, dtype=str) == name] - start for name in
+              ("primary_pion", "muon_decay_compatible", "secondaries", "unclassified")}
+    summary["truth_photons_in_window"] = {
+        key: int(np.count_nonzero((value >= 0) & (value < width))) for key, value in groups.items()}
+    return summary, residual, groups
+
+
+def plot_timing(entry, diagnostic, width, out):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    summary, residual, groups = diagnostic
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
+    fig.suptitle(f"Original entry {entry}: photon truth relative to the digit burst")
+    for ax, limits in zip(axes, [(-25, 100), (-100, 10000)]):
+        bins = np.linspace(*limits, 126)
+        for name, values in groups.items():
+            h = np.histogram(values, bins)[0]
+            if h.any():
+                ax.stairs(h, bins, label=name.replace("_", " "))
+        ax.axvspan(0, width, alpha=.15, label="Digit prompt window")
+        ax.set(xlabel="Arrival time minus burst start (ns)", ylabel="Photons / bin", yscale="log")
+        ax.legend(fontsize=7)
+    ax = axes[2]
+    if residual.size:
+        ax.hist(residual, bins=40, histtype="step")
+    ax.axvline(0, color="k", ls="--")
+    ax.set(xlabel="First prompt digit − nearest truth photon on same PMT (ns)",
+           ylabel="PMTs / bin",
+           title=f"{summary['matched_within_3_ns']}/{summary['prompt_digit_pmts']} within 3 ns")
+    fig.savefig(out / f"entry_{entry}_photon_timing.png", dpi=150)
+    plt.close(fig)
+
+
 def main():
     from scripts.plot_event import DEFAULT_MAPPING_PATH
 
@@ -157,14 +225,36 @@ def main():
     parser.add_argument("--mapping-file", type=Path, default=DEFAULT_MAPPING_PATH)
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--prompt-csv", type=Path, help="Matching topology CSV for timing diagnostics")
+    parser.add_argument("--truth-time-offset-ns", type=float, default=0.)
     args = parser.parse_args()
     if args.top_tracks < 0:
         parser.error("--top-tracks must be nonnegative")
     fields = (*TRACK_FIELDS, *PHOTON_FIELDS, "pid", "direction", "track_dir",
               "track_start_position", "track_stop_position")
+    windows = {}
+    if args.prompt_csv:
+        if not np.isfinite(args.truth_time_offset_ns):
+            parser.error("Truth time offset must be finite")
+        width = float(json.loads(args.prompt_csv.with_name("summary.json").read_text(
+            encoding="utf-8"))["prompt_window_ns"])
+        with args.prompt_csv.open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                entry = int(row["event_index"])
+                if entry in args.entries and Path(row["input_file"]).resolve() == args.npz.resolve() and row["status"] == "prompt":
+                    if entry in windows:
+                        parser.error(f"Duplicate prompt row for entry {entry}")
+                    windows[entry] = row
+        if set(args.entries) != windows.keys() or not np.isfinite(width) or width <= 0:
+            parser.error("Need matching prompt rows and a valid window width for all requested entries")
+        timing_fields = ("true_hit_time", "digi_hit_time", "digi_hit_charge", "digi_hit_pmt",
+                         "digi_hit_trigger", "trigger_time")
+        fields += timing_fields
     events = {entry: {} for entry in args.entries}
     with np.load(args.npz, allow_pickle=True) as archive:
         available = set(archive.files)
+        if args.prompt_csv and (missing := (set(timing_fields[:4]) | set(PHOTON_FIELDS)) - available):
+            parser.error(f"Missing timing fields: {', '.join(sorted(missing))}")
         # Decompress one field at a time; retain only the requested entries.
         for key in fields:
             if key not in available:
@@ -180,8 +270,16 @@ def main():
     report = {"source": str(args.npz), "available_fields": sorted(available),
               "entries": {}}
     for entry, event in events.items():
-        result, maps = inspect_event(event, top_tracks=args.top_tracks)
+        labels = [] if args.prompt_csv else None
+        result, maps = inspect_event(event, top_tracks=args.top_tracks, photon_labels=labels)
         render(entry, maps, args.output_dir, args.mapping_file, args.npz_tube_offset, result)
+        if args.prompt_csv:
+            row = windows[entry]
+            diagnostic = timing_diagnostic(event, labels, float(row["prompt_start_ns"]),
+                                           width, row["time_mode"], args.truth_time_offset_ns)
+            result["timing"] = dict(diagnostic[0], window_ns=width,
+                                    truth_time_offset_ns=args.truth_time_offset_ns)
+            plot_timing(entry, diagnostic, width, args.output_dir)
         report["entries"][entry] = result
     rendered = json.dumps(report, indent=2)
     (args.output_dir / "photon_truth_summary.json").write_text(rendered + "\n", encoding="utf-8")
