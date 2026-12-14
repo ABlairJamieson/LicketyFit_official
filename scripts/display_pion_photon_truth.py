@@ -26,7 +26,11 @@ def unit(vector):
     return vector / norm if norm > 0 else None
 
 
-def inspect_event(event):
+PARTICLES = {11: "electron", -11: "positron", 13: "mu_minus", -13: "mu_plus",
+             211: "pi_plus", -211: "pi_minus", 22: "gamma", 2212: "proton"}
+
+
+def inspect_event(event, top_tracks=0):
     """Resolve the primary by track record, never by pion PDG alone."""
     report = {}
     event_dir = unit(event.get("direction"))
@@ -39,7 +43,7 @@ def inspect_event(event):
         if len({len(ids), len(pids), len(parents), len(flags)}) != 1:
             raise ValueError("Inconsistent track column lengths")
         multiplicity = Counter(ids)
-        tracks = {int(i): (int(p), int(f)) for i, p, f in zip(ids, parents, flags)
+        tracks = {int(i): (int(p), int(f), int(pid)) for i, p, f, pid in zip(ids, parents, flags, pids)
                   if multiplicity[i] == 1}
         candidates = np.flatnonzero((np.abs(pids) == 211) & (parents == 0) & (flags == 0))
         report["primary_candidates"] = [int(i) for i in ids[candidates]]
@@ -80,6 +84,7 @@ def inspect_event(event):
             raise ValueError("Photon PMT and parent arrays have different lengths")
         for label in ("primary_pion", "secondaries", "unclassified"):
             maps[label] = Counter()
+        by_pid, by_track = {}, {}
         for pmt, parent in zip(pmts, parent_ids):
             track = tracks.get(int(parent))
             if parent <= 0 or primary is None:
@@ -91,7 +96,24 @@ def inspect_event(event):
             else:
                 label = "unclassified"
             maps[label][int(pmt)] += 1
+            if label == "secondaries":
+                by_pid.setdefault(track[2], Counter())[int(pmt)] += 1
+                by_track.setdefault(int(parent), Counter())[int(pmt)] += 1
         report["photon_counts_all_times"] = {k: sum(v.values()) for k, v in maps.items()}
+        report["secondary_photons_by_pdg"] = {
+            pid: sum(counts.values()) for pid, counts in sorted(by_pid.items())
+        }
+        ranked = sorted(by_track, key=lambda i: (-sum(by_track[i].values()), i))
+        report["secondary_tracks_ranked"] = [
+            dict(track_id=i, pdg=tracks[i][2], parent_pdg=tracks[i][0],
+                 photons=sum(by_track[i].values()), illuminated_pmts=len(by_track[i]))
+            for i in ranked
+        ]
+        if top_tracks:
+            for i in ranked[:top_tracks]:
+                pid = tracks[i][2]
+                name = PARTICLES.get(pid, f"pdg_{pid}")
+                maps[f"secondary_track_{i}_{name}"] = by_track[i]
     else:
         report["photon_status"] = "Missing " + ", ".join(k for k in PHOTON_FIELDS if k not in event)
     return report, maps
@@ -130,10 +152,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("npz", type=Path, help="Trusted original DataTools NPZ, not a hit skim")
     parser.add_argument("--entries", type=int, nargs="+", default=[411, 569])
+    parser.add_argument("--top-tracks", type=int, default=0,
+                        help="Also draw this many brightest secondary tracks per event")
     parser.add_argument("--mapping-file", type=Path, default=DEFAULT_MAPPING_PATH)
     parser.add_argument("--npz-tube-offset", type=int, default=1)
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
+    if args.top_tracks < 0:
+        parser.error("--top-tracks must be nonnegative")
     fields = (*TRACK_FIELDS, *PHOTON_FIELDS, "pid", "direction", "track_dir",
               "track_start_position", "track_stop_position")
     events = {entry: {} for entry in args.entries}
@@ -154,7 +180,7 @@ def main():
     report = {"source": str(args.npz), "available_fields": sorted(available),
               "entries": {}}
     for entry, event in events.items():
-        result, maps = inspect_event(event)
+        result, maps = inspect_event(event, top_tracks=args.top_tracks)
         render(entry, maps, args.output_dir, args.mapping_file, args.npz_tube_offset, result)
         report["entries"][entry] = result
     rendered = json.dumps(report, indent=2)

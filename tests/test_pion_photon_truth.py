@@ -16,3 +16,9 @@ def test_direction_and_photon_truth(tmp_path):
     render(411, maps, tmp_path, DEFAULT_MAPPING_PATH, 1, report)
     assert len(list(tmp_path.glob("entry_411_*.png"))) == 3
     assert not any(report["photon_counts_outside_display"].values())
+    report, maps = inspect_event(event, top_tracks=1)
+    assert report["secondary_photons_by_pdg"] == {211: 1}
+    assert report["secondary_tracks_ranked"] == [
+        dict(track_id=2, pdg=211, parent_pdg=211, photons=1, illuminated_pmts=1)
+    ]
+    assert maps["secondary_track_2_pi_plus"] == {1842: 1}
