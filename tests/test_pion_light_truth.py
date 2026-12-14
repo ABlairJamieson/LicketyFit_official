@@ -1,4 +1,12 @@
-from scripts.study_pion_light_truth import event_metrics, summarize
+from scripts.study_pion_light_truth import event_metrics, prompt_event, summarize
+
+
+def test_prompt_uses_shifted_arrivals_and_excludes_upper_edge():
+    event = dict(true_hit_time=[89, 90, 109, 110, float("nan")],
+                 true_hit_parent=[1, 1, 2, 2, 2], true_hit_pmt=[0, 1, 2, 3, 4])
+    gated, counts = prompt_event(event, 100, 20, 10)
+    assert gated["true_hit_pmt"].tolist() == [1, 2]
+    assert counts == dict(before=1, inside=2, after=1, nonfinite=1)
 
 
 def test_counts_candidates_and_sources_without_reassigning_ambiguous_photons():
