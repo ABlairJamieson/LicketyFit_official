@@ -1,0 +1,18 @@
+from scripts.display_pion_photon_truth import inspect_event, render
+from scripts.plot_event import DEFAULT_MAPPING_PATH
+
+
+def test_direction_and_photon_truth(tmp_path):
+    event = dict(pid=211, direction=[0, 0, -1], track_id=[1, 2, 3, 3, 4],
+                 track_pid=[211, 211, 11, 11, 13], track_parent=[0, 211, 211, 211, 0],
+                 track_flag=[0, 0, 0, 0, -1], track_dir=[[0, 0, 1]] * 5)
+    report, maps = inspect_event(event)
+    assert report["direction_difference_deg"] == 180
+    assert "photon_status" in report and not maps
+    event.update(true_hit_pmt=[1842, 1842, 1841, 1841, 1841],
+                 true_hit_parent=[1, 2, 3, 4, 99])
+    report, maps = inspect_event(event)
+    assert report["photon_counts_all_times"] == dict(primary_pion=1, secondaries=1, unclassified=3)
+    render(411, maps, tmp_path, DEFAULT_MAPPING_PATH, 1, report)
+    assert len(list(tmp_path.glob("entry_411_*.png"))) == 3
+    assert not any(report["photon_counts_outside_display"].values())
