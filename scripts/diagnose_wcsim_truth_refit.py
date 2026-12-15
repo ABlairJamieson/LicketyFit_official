@@ -10,6 +10,35 @@ from pathlib import Path
 import pickle
 
 
+def straight_replay(saved, slot, skim_entry, make_objective):
+    details = saved.get('results')
+    if details is None:
+        return {'status': 'missing_details', 'matches': None,
+                'message': 'Save the fit with SAVE_DETAILED_EVENT_RESULTS = True.'}
+    if len(details) != len(saved['source_event_index']):
+        raise ValueError('Detailed results do not align with saved fit rows')
+    detail = details[slot]
+    if int(detail.get('source_event_index', skim_entry)) != skim_entry:
+        raise ValueError(f'Detailed result does not match skim entry {skim_entry}')
+    values = detail.get('straight_fit_values')
+    stored = detail.get('straight_fit_fval')
+    if values is None or stored is None:
+        return {'status': 'missing_straight_fit', 'matches': None,
+                'final_score_definition': detail.get('fval_definition')}
+    track = {key: float(values[key]) for key in ('x0', 'y0', 'z0', 'cx', 'cy', 'cz', 'length', 't0')}
+    stored = float(stored)
+    if not all(math.isfinite(x) for x in (*track.values(), stored)):
+        return {'status': 'nonfinite_saved_straight_fit', 'matches': None}
+    parameters, _, objective = make_objective(track)
+    replay = float(objective(parameters))
+    return dict(status='scored' if math.isfinite(replay) else 'nonfinite_replay',
+                track=track, stored_nll=stored,
+                replayed_nll=replay if math.isfinite(replay) else None,
+                replay_minus_stored_nll=replay - stored if math.isfinite(replay) else None,
+                matches=math.isfinite(replay) and abs(replay - stored) <= 0.01,
+                final_score_definition=detail.get('fval_definition'))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('fits', type=Path, help='Trusted saved LicketyFit dictionary')
@@ -19,6 +48,8 @@ def main():
     p.add_argument('--truth-y-offset-mm', type=float, default=424.763,
                    help='WCSim truth to WCTE fit translation (use 0 for unshifted geometry)')
     args = p.parse_args()
+    if args.output.exists():
+        p.error(f'Output already exists: {args.output}; choose a new output filename.')
     with args.fits.open('rb') as handle:
         saved = pickle.load(handle)
     with args.topology.open(newline='', encoding='utf-8') as handle:
@@ -81,6 +112,7 @@ def main():
         sv, _, so = objective(fit)
         replay = float(so(sv))
         stored = float(saved['est_fcn'][i])
+        straight = straight_replay(saved, i, idx, objective)
         sp, sn = profile(so, sv)
         tv, chart, to = objective(truth)
         tp, tn = profile(to, tv)
@@ -92,6 +124,7 @@ def main():
             full_cross_sweeps=d.JOINT_FULL_CROSS_SWEEPS)
         rv, rn = profile(to, refit.values)
         result = dict(original_entry=entry, skim_entry=idx, driver_prompt_ns=[lo, hi],
+                      straight_fit_replay=straight,
                       stored_nll=stored, replayed_saved_nll=replay,
                       saved_replay_matches=math.isclose(stored, replay, rel_tol=0., abs_tol=0.01),
                       saved_profiled_nll=sn, truth_profiled_nll=tn, truth_seeded_refit_nll=rn,
