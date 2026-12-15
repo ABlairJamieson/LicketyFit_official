@@ -6422,7 +6422,7 @@ if _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE != "cosmic":
         }
 
 
-    def fit_event(obs_pes, obs_ts):
+    def fit_event(obs_pes, obs_ts, *, straight_replay_entry=None):
         """Fit one event with beam-quality navigation and a geometry-global escape.
 
         WCTE first reproduces the accepted beam/entry-guard fit.  A separate
@@ -6887,6 +6887,28 @@ if _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE != "cosmic":
             if np.isfinite(value)
         }
         straight_fval = float(exact_result.fval)
+        straight_replay = None
+        if straight_replay_entry is not None:
+            straight_replay = {
+                "skim_entry": straight_replay_entry,
+                "optimizer_nll": straight_fval,
+            }
+            try:
+                # Use the original tangent chart and coordinates, but a fresh
+                # objective so a cached optimizer value cannot mask a mismatch.
+                replay_objective = make_objective(
+                    obs_pes, obs_ts, exact_result.chart, exact_mode, proxy=False
+                )
+                replay_nll = float(replay_objective(dict(exact_result.values)))
+                finite = math.isfinite(replay_nll) and math.isfinite(straight_fval)
+                straight_replay.update(
+                    replay_nll=replay_nll if math.isfinite(replay_nll) else None,
+                    replay_minus_optimizer_nll=replay_nll - straight_fval if finite else None,
+                    matches=finite and abs(replay_nll - straight_fval) <= 0.01,
+                )
+            except Exception as exc:
+                straight_replay.update(matches=None, replay_error=f"{type(exc).__name__}: {exc}")
+            print("Straight-fit production replay: " + json.dumps(straight_replay), flush=True)
         coherent_result = None
         mcs_attempted = bool(USE_COHERENT_FISHER)
         mcs_applied = False
@@ -7275,6 +7297,7 @@ if _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE != "cosmic":
             "fval": float(final_fval),
             "fval_definition": str(fval_definition),
             "straight_fit_fval": float(straight_fval),
+            "straight_fit_production_replay": straight_replay,
             "straight_fit_values": dict(straight_values),
             "straight_fit_errors": dict(straight_errors),
             "event_mean_contamination_fraction": float(
@@ -7931,7 +7954,15 @@ if _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE != "cosmic":
 
         event_wall0 = time.perf_counter()
         try:
-            result = fit_event(OBS_PES_ALL[index], OBS_TS_ALL[index])
+            source_index = int(EVENT_START_INDEX) + index
+            replay_entries = _env_int_list("WCSIM_STRAIGHT_REPLAY_ENTRIES", [])
+            replay_requested = (source_index in replay_entries
+                                and not _env_bool("LF_RUNTIME_BOOTSTRAP_CHILD", False))
+            if replay_requested and USE_FERMI_EYGES:
+                print(f"Straight-fit production replay skipped for skim entry {source_index}: "
+                      "staged Fermi-Eyges fit is not supported by this check", flush=True)
+            result = fit_event(OBS_PES_ALL[index], OBS_TS_ALL[index],
+                               straight_replay_entry=source_index if replay_requested else None)
         except Exception as exc:
             # Validation runs must preserve successful events and make every
             # failed physics certificate explicit.  Returning a typed failure
