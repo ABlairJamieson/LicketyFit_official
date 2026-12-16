@@ -14423,7 +14423,7 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
         }
 
 
-    def fit_event(obs_pes, obs_ts):
+    def fit_event(obs_pes, obs_ts, *, straight_replay_entry=None):
         """Fit one event with beam-quality navigation and a geometry-global escape.
 
         WCTE first reproduces the accepted beam/entry-guard fit.  A separate
@@ -19076,6 +19076,27 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             start_hypothesis=chosen_start_hypothesis,
         )
         straight_fval = float(exact_result.fval)
+        straight_replay = None
+        if straight_replay_entry is not None:
+            from dataclasses import replace
+
+            straight_replay = dict(skim_entry=straight_replay_entry, optimizer_nll=straight_fval)
+            try:
+                replay = replace(
+                    exact_objective, emitter=exact_objective.emitter.copy(),
+                    cache={}, prediction_cache={}, charge_nll_cache={},
+                    boundary_interface_diagnostics={}, last_boundary_interface_error=None,
+                )
+                nll = float(replay(dict(exact_result.values)))
+                finite = math.isfinite(nll) and math.isfinite(straight_fval)
+                straight_replay.update(
+                    replay_nll=nll if math.isfinite(nll) else None,
+                    replay_minus_optimizer_nll=nll - straight_fval if finite else None,
+                    matches=finite and abs(nll - straight_fval) <= 0.01,
+                )
+            except Exception as exc:
+                straight_replay.update(matches=None, replay_error=f"{type(exc).__name__}: {exc}")
+            print("Straight-fit production replay: " + json.dumps(straight_replay), flush=True)
         coherent_result = None
         final_values = dict(straight_values)
         errors = dict(straight_errors)
@@ -22131,13 +22152,20 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
 
         profile_index = _env_int("LF_CPROFILE_LOCAL_EVENT_INDEX", -1)
         profile_path = os.environ.get("LF_CPROFILE_EVENT_PATH", "").strip()
+        source_index = int(EVENT_START_INDEX) + index
+        event_fitter = fit_event
+        if (source_index in _env_int_list("WCSIM_STRAIGHT_REPLAY_ENTRIES", [])
+                and not _env_bool("LF_RUNTIME_BOOTSTRAP_CHILD", False)):
+            from functools import partial
+
+            event_fitter = partial(fit_event, straight_replay_entry=source_index)
         if index == profile_index and profile_path:
             import cProfile
 
             profiler = cProfile.Profile()
             profiler.enable()
             result = _fit_event_with_failure_record(
-                fit_event,
+                event_fitter,
                 OBS_PES_ALL[index],
                 OBS_TS_ALL[index],
                 event_index=index,
@@ -22148,7 +22176,7 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             profiler.dump_stats(profile_path)
         else:
             result = _fit_event_with_failure_record(
-                fit_event,
+                event_fitter,
                 OBS_PES_ALL[index],
                 OBS_TS_ALL[index],
                 event_index=index,
