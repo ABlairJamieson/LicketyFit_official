@@ -19097,6 +19097,76 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             except Exception as exc:
                 straight_replay.update(matches=None, replay_error=f"{type(exc).__name__}: {exc}")
             print("Straight-fit production replay: " + json.dumps(straight_replay), flush=True)
+        truth_challenge = None
+        truth_csv = os.environ.get("WCSIM_STRAIGHT_TRUTH_CSV", "").strip()
+        if straight_replay_entry is not None and truth_csv:
+            import csv
+            from dataclasses import replace
+
+            truth_challenge = dict(skim_entry=straight_replay_entry)
+            try:
+                if FIT_MODE != "full_length" or chosen_start_hypothesis != "internal_start":
+                    raise ValueError("Truth challenger requires an internal-start full_length fit")
+                fixed = _optimizer_fixed_params(chosen_start_hypothesis)
+                if set(fixed) & {"x0", "y0", "z0", "dir_u", "dir_v", "direction", "length"} or FIXED_DIRECTION is not None:
+                    raise ValueError("Truth challenger requires a free vertex, direction and length")
+                topology = Path(truth_csv).resolve()
+                if topology.with_name("licketyfit_pi_plus.npz") != Path(INPUT_FILE).resolve():
+                    raise ValueError("Truth CSV must be beside the input pi+ skim")
+                with topology.open(newline="", encoding="utf-8") as handle:
+                    matches = [row for row in csv.DictReader(handle)
+                               if row.get("sample") == "pi+"
+                               and row.get("licketyfit_event_index") == str(straight_replay_entry)]
+                if len(matches) != 1:
+                    raise ValueError("Expected exactly one truth row for the selected skim entry")
+                row = matches[0]
+                truth_challenge["original_entry"] = int(row["event_index"])
+                cz = float(row["truth_direction_z"])
+                phi = math.radians(float(row["truth_phi_deg"]))
+                transverse = math.sqrt(max(0., 1. - cz * cz))
+                seed = {f"{a}0": 10 * float(row[f"truth_vertex_{a}_cm"]) for a in "xyz"}
+                seed["y0"] += _env_float("WCSIM_STRAIGHT_TRUTH_Y_OFFSET_MM", 424.763)
+                seed.update(cx=transverse * math.cos(phi), cy=transverse * math.sin(phi), cz=cz,
+                            length=float(RANGE_LOOKUP.energy_to_range_mm(float(row["pion_kinetic_energy_mev"]))),
+                            t0=float(exact_result.values["t0"]))
+                values, chart = seed_values_and_chart_for_fit(seed)
+                objective = replace(
+                    exact_objective, chart=chart, emitter=exact_objective.emitter.copy(),
+                    cache={}, prediction_cache={}, charge_nll_cache={},
+                    boundary_interface_diagnostics={}, last_boundary_interface_error=None,
+                )
+                def profile(values):
+                    if "t0" in fixed or exact_mode == "charge_only":
+                        return values
+                    return dict(profile_t0(
+                        objective, values, limits=T0_LIMITS,
+                        coarse_step_ns=T0_PROFILE_COARSE_STEP_NS,
+                        refine_levels=T0_PROFILE_REFINE_LEVELS,
+                        refine_factor=T0_PROFILE_REFINE_FACTOR,
+                    ).values)
+
+                values = profile(values)
+                seed_nll = float(objective(values))
+                if not math.isfinite(seed_nll):
+                    raise ValueError("Truth seed has nonfinite NLL in the selected objective")
+                challenger = track_aligned_block_optimize(
+                    objective, values, fixed_params=fixed, sweeps=JOINT_EXACT_SWEEPS,
+                    initial_steps=EXACT_STEPS, length_limits=length_limits,
+                    full_range_limits=full_range_limits, full_cross_sweeps=JOINT_FULL_CROSS_SWEEPS,
+                )
+                fitted = profile(challenger.values)
+                nll = float(objective(fitted))
+                truth_challenge.update(
+                    blind_straight_nll=straight_fval, truth_seed_nll=seed_nll,
+                    truth_seeded_straight_nll=nll if math.isfinite(nll) else None,
+                    truth_minus_blind_nll=nll - straight_fval if math.isfinite(nll) else None,
+                    truth_seed=seed,
+                    truth_seeded_track={k: float(v) for k, v in fitted.items()},
+                    truth_seeded_direction=list(map(float, chart.direction(fitted["dir_u"], fitted["dir_v"]))),
+                )
+            except Exception as exc:
+                truth_challenge["error"] = f"{type(exc).__name__}: {exc}"
+            print("Straight-fit truth challenger: " + json.dumps(truth_challenge), flush=True)
         coherent_result = None
         final_values = dict(straight_values)
         errors = dict(straight_errors)
@@ -20603,6 +20673,8 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             "boundary_exit_mpmt_slot": int(
                 final_values.get("boundary_exit_mpmt_slot", -1)
             ),
+            "straight_fit_production_replay": straight_replay,
+            "straight_fit_truth_challenger": truth_challenge,
             "straight_fit_fval": float(straight_fval),
             "straight_fit_values": dict(straight_values),
             "straight_fit_errors": dict(straight_errors),
