@@ -153,12 +153,17 @@ def overlay_cones(ax, row, mapping_path, fit_frame, refractive_index):
             notes.append(f"{name}: no cone (missing parameters or below threshold)")
             continue
         opening, rays = cone
+        axis = np.asarray(direction, dtype=float)
+        axis /= np.linalg.norm(axis)
+        theta = np.degrees(np.arccos(np.clip(axis[2], -1., 1.)))
+        phi = np.degrees(np.arctan2(axis[1], axis[0]))
+        label = f"{name}: opening {opening:.1f}° | θ {theta:.1f}°, φ {phi:.1f}°"
         segments = project_cone(vertex, rays, mapping_path, layout)
         if not segments:
             notes.append(f"{name}: no wall intersection")
         for i, segment in enumerate(segments):
             ax.plot(*segment.T, linestyle=linestyle, color=color, lw=.85, alpha=.85,
-                    label=f"{name}: {opening:.1f}°" if i == 0 else None)
+                    label=label if i == 0 else None)
     ax.set_xlabel(f"Initial cone on idealized cylinder and endcaps; n={refractive_index:g}"
                   + ("\n" + "; ".join(notes) if notes else ""), color="white", fontsize=8)
     if ax.get_legend_handles_labels()[0]:

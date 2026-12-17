@@ -72,10 +72,11 @@ def fit(args):
     import run_wcsim as launcher
 
     out = args.directory.resolve()
-    if (out / "blind.dict").exists():
-        raise SystemExit("blind.dict already exists; preserve it before running again.")
+    filename = "blind_broad.dict" if args.broad_seeds else "blind.dict"
+    if (out / filename).exists():
+        raise SystemExit(f"{filename} already exists; preserve it before running again.")
     launcher.INPUT_FILE = str(out / "licketyfit_pi_plus.npz")
-    launcher.OUTPUT_FILE = str(out / "blind.dict")
+    launcher.OUTPUT_FILE = str(out / filename)
     launcher.EVENT_START_INDEX, launcher.N_EVENTS = 0, 50
     launcher.FIT_PARTICLE = "pion"
     launcher.SEEDING_MODE = "general"
@@ -90,6 +91,13 @@ def fit(args):
             del os.environ[key]
     launcher.EXTRA_DRIVER_ENV = {k: v for k, v in launcher.EXTRA_DRIVER_ENV.items()
                                  if not k.startswith("WCSIM_STRAIGHT_")}
+    if args.broad_seeds:
+        launcher.EXTRA_DRIVER_ENV.update(
+            WCTE_INCLUDE_DETECTOR_GLOBAL=True,
+            WCTE_GLOBAL_DIRECTION_FIBONACCI=32,
+            WCTE_GLOBAL_PROXY_CANDIDATES=16,
+            WCTE_GLOBAL_CHALLENGE_CANDIDATES=8,
+        )
     sys.argv = [str(HERE / "run_wcsim.py"), "--verbose"]
     launcher.main()
 
@@ -99,12 +107,14 @@ def review(args):
     from analyze_wcsim_postfit import join_results, plot
     from display_pion_skim import WCTE_Y_OFFSET_MM
 
-    out = args.directory
-    with (out / "blind.dict").open("rb") as handle:
+    pilot = args.directory
+    out = pilot / ("review_broad" if args.broad_seeds else "review_baseline")
+    filename = "blind_broad.dict" if args.broad_seeds else "blind.dict"
+    with (pilot / filename).open("rb") as handle:
         fits = pickle.load(handle)
-    if Path(fits["metadata"]["input_file"]).resolve() != (out / "licketyfit_pi_plus.npz").resolve():
+    if Path(fits["metadata"]["input_file"]).resolve() != (pilot / "licketyfit_pi_plus.npz").resolve():
         raise SystemExit("Fit input does not match this pilot skim.")
-    rows = join_results(fits, read_csv(out / "event_topology.csv"), charge_max=500, skim_sample="pi+")
+    rows = join_results(fits, read_csv(pilot / "event_topology.csv"), charge_max=500, skim_sample="pi+")
     rows.sort(key=lambda r: int(r["fit_input_event_index"]))
     if [int(r["fit_input_event_index"]) for r in rows] != list(range(50)):
         raise SystemExit("Expected completed results for all 50 skim entries.")
@@ -130,6 +140,7 @@ def review(args):
         if np.isfinite(norm) and norm > 0 and np.isfinite(truth).all():
             r["direction_error_deg"] = float(np.rad2deg(np.arccos(np.clip(direction @ truth / norm, -1, 1))))
     table = out / "postfit_events.csv"
+    out.mkdir(parents=True, exist_ok=True)
     write_csv(table, rows)
     plot(rows, out)
     summary = dict(events=len(rows), accepted=sum(r["fit_accepted"] for r in rows))
@@ -138,7 +149,7 @@ def review(args):
         summary[key] = dict(n=len(values), median=float(np.median(values)) if values else None,
                             p68=float(np.percentile(values, 68)) if values else None)
     (out / "fit_summary.json").write_text(json.dumps(summary, indent=2))
-    run("display_pion_skim.py", out / "licketyfit_pi_plus.npz", table,
+    run("display_pion_skim.py", pilot / "licketyfit_pi_plus.npz", table,
         "--skim-entry", *range(50), "--cone-overlay", "--fit-frame", args.fit_frame,
         "--output-dir", out / "displays")
     pages = []
@@ -169,6 +180,8 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)
         p.set_defaults(func=func)
+        if name in ("fit", "review"):
+            p.add_argument("--broad-seeds", action="store_true", help="Use the broader-seed fit variant")
         if name == "prepare":
             p.add_argument("--npz", required=True, type=Path)
             p.add_argument("--geofile", required=True, type=Path)
