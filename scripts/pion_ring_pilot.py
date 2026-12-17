@@ -278,9 +278,93 @@ def all_prompt_pilot(args):
                                          fit_frame=args.fit_frame, summary=True))
 
 
+def seed_flipbook(args):
+    import math
+
+    pilot = args.directory
+    out = pilot / "seed_flipbook"
+    out.mkdir(exist_ok=True)
+    with (pilot / "hit_seed_all_prompt.dict").open("rb") as handle:
+        saved = pickle.load(handle)
+    skim = pilot / "licketyfit_pi_plus.npz"
+    if Path(saved["metadata"]["input_file"]).resolve() != skim.resolve():
+        raise SystemExit("Fit input does not match this pilot skim.")
+    fits = dict(zip(saved["source_event_index"], saved["results"], strict=True))
+    rows = sorted(read_csv(pilot / "event_topology.csv"), key=lambda r: int(r["licketyfit_event_index"]))
+    if args.entries:
+        rows = [r for r in rows if int(r["event_index"]) in args.entries]
+        if {int(r["event_index"]) for r in rows} != set(args.entries):
+            raise SystemExit("Requested original entry is not in the pilot.")
+    if not rows:
+        raise SystemExit("No entries to display.")
+    metrics = {int(r["original_entry"]): r for r in read_csv(pilot / "all_prompt_pairs.csv")}
+    pages = []
+    variants = {"blind": [], "all_prompt": []}
+    for row in rows:
+        idx, original = int(row["licketyfit_event_index"]), int(row["event_index"])
+        result = fits[idx]
+        blind = result["straight_fit_values"]
+        challenger = (result.get("straight_fit_hit_seed_challengers") or {}).get("fits", {}).get("all_prompt", {})
+        tracks = {"blind": (blind, [blind.get(f"c{a}") for a in "xyz"], result["straight_fit_fval"]),
+                  "all_prompt": (challenger.get("parameters"), challenger.get("direction"), challenger.get("nll"))}
+        panels = []
+        for name, (params, direction, nll) in tracks.items():
+            display = dict(row, fit_input_event_index=idx)
+            caption = f"{name}: no finite fit"
+            if params and direction is not None and nll is not None and math.isfinite(nll):
+                display.update({f"fit_{a}": params[f"{a}0"] for a in "xyz"})
+                display.update({f"fit_c{a}": d for a, d in zip("xyz", direction)})
+                caption = f"{name}: NLL {nll:.2f}"
+                pair = metrics.get(original)
+                if pair:
+                    caption += f" | {float(pair[name+'_direction_deg']):.1f}° | {float(pair[name+'_vertex_mm']):.0f} mm"
+            # Do not reuse the fit energy of a different track. Use the
+            # existing truth-KE opening for both fitted-axis overlays.
+            if params and direction is not None and nll is not None and math.isfinite(nll):
+                display["fit_initial_kinetic_energy_mev"] = row["pion_kinetic_energy_mev"]
+            variants[name].append(display)
+            panels.append(f'<figure><figcaption>{html.escape(caption)}</figcaption>'
+                          f'<img src="{name}/pion_skim_{idx:04d}_wcte_cones.png" loading="lazy" alt="Cone display"></figure>')
+        if args.photon_truth:
+            panels.append(f'<figure><figcaption>20 ns photon truth by emitter</figcaption>'
+                          f'<img src="photons/entry_{original}_photon_composite.png" loading="lazy" alt="Photon truth"></figure>')
+        pages.append(f'<section hidden><h2>Original entry {original} | skim {idx}</h2>{"".join(panels)}</section>')
+    for name, display_rows in variants.items():
+        table = out / f"{name}.csv"
+        write_csv(table, display_rows)
+        run("display_pion_skim.py", skim, table, "--skim-entry",
+            *(r["licketyfit_event_index"] for r in rows), "--cone-overlay",
+            "--fit-frame", args.fit_frame, "--output-dir", out / name)
+    if args.photon_truth:
+        sources = {r["input_file"] for r in rows}
+        if len(sources) != 1:
+            raise SystemExit("Photon truth requires one original NPZ source.")
+        run("display_pion_photon_truth.py", sources.pop(), "--entries", *(r["event_index"] for r in rows),
+            "--prompt-csv", pilot / "event_topology.csv", "--truth-time-offset-ns", 0,
+            "--composite", "--top-tracks", 5, "--output-dir", out / "photons")
+    (out / "flipbook.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>Pion seed comparison</title>'
+        '<style>body{background:#141414;color:#eee;text-align:center;font:16px system-ui}'
+        'figure{display:inline-block;vertical-align:top;width:min(47vw,850px);margin:6px}img{width:100%}</style>'
+        '<h1>Blind vs all-prompt</h1><p>Both fitted-axis cones use the truth-KE opening to compare geometry; '
+        'they do not show fitted energy. Captions give 3D direction and vertex errors.</p>'
+        '<button onclick="show(i-1)">Previous</button> <button onclick="show(i+1)">Next</button>'
+        + "".join(pages) + '<script>let i=0,p=[...document.querySelectorAll("section")];'
+        'function show(j){p[i].hidden=true;i=Math.max(0,Math.min(p.length-1,j));p[i].hidden=false}'
+        'onkeydown=e=>{if(e.key==="ArrowLeft")show(i-1);if(e.key==="ArrowRight")show(i+1)};show(0)</script>',
+        encoding="utf-8")
+    print(out / "flipbook.html")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    flipbook = sub.add_parser("seed-flipbook", help="Compare saved blind and all-prompt cone overlays")
+    flipbook.add_argument("directory", type=Path)
+    flipbook.add_argument("--entries", nargs="+", type=int, help="Original entries; defaults to all 50")
+    flipbook.add_argument("--photon-truth", action="store_true", help="Include prompt emitter-attributed truth")
+    flipbook.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
+    flipbook.set_defaults(func=seed_flipbook)
     comparison = sub.add_parser("compare-hit-seeds", help="Compare saved straight fits against truth")
     comparison.add_argument("directory", type=Path)
     comparison.add_argument("--fits", default="hit_seed_comparison_v2.dict", help="Trusted saved fit dictionary")
