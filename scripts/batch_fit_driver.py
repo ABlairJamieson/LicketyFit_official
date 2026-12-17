@@ -19173,6 +19173,90 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             except Exception as exc:
                 truth_challenge["error"] = f"{type(exc).__name__}: {exc}"
             print("Straight-fit truth challenger: " + json.dumps(truth_challenge), flush=True)
+        hit_seed_challenges = None
+        if straight_replay_entry is not None and _env_bool("WCSIM_HIT_SEED_CHALLENGERS", False):
+            from dataclasses import replace
+            from LicketyFit.multilateration_seeding import fit_point_multilateration
+
+            hit_seed_challenges = dict(skim_entry=straight_replay_entry, blind_nll=straight_fval,
+                                       blind_start_hypothesis=chosen_start_hypothesis, fits={})
+            try:
+                fixed = _optimizer_fixed_params("internal_start")
+                if FIT_MODE != "full_length" or BOUNDARY_CLIPPED_TRACK or (
+                    set(fixed) - {"t0"}
+                ) or FIXED_DIRECTION is not None:
+                    raise ValueError("Hit challengers require free internal-start full_length geometry")
+                charge = np.asarray(obs_pes, dtype=float)
+                times = np.asarray(obs_ts, dtype=float)
+                hits = np.flatnonzero(np.isfinite(times) & (times >= PMT_MODEL.first_arrival_prompt_min_ns)
+                                      & (times < PMT_MODEL.first_arrival_prompt_max_ns)
+                                      & np.isfinite(charge) & (charge > 0))
+                first = hits[np.argsort(times[hits], kind="stable")[:10]]
+                if len(first) != 10:
+                    raise ValueError("Fewer than ten timed prompt PMTs")
+                point = fit_point_multilateration(
+                    DETECTOR, P_LOCATIONS[first], charge[first], times[first],
+                    minimum_hits=10, group_refractive_index=COSMIC_MULTILATERATION_GROUP_INDEX,
+                    timing_sigma_ns=float(getattr(PMT_MODEL, "single_pe_time_std", 1.0)),
+                )
+                vertex = point.safe_reference_mm
+                hit_seed_challenges["vertex_seed_mm"] = vertex.tolist()
+                hit_seed_challenges["prompt_pmts"] = int(len(hits))
+                for name, indices in (("first10", first), ("all_prompt", hits)):
+                    try:
+                        rays = P_LOCATIONS[indices] - vertex
+                        norms = np.linalg.norm(rays, axis=1)
+                        valid = norms > 0
+                        axis = normalize_direction(np.sum(
+                            rays[valid] * (charge[indices][valid] / norms[valid])[:, None], axis=0
+                        ))
+                        seed = dict(zip(("x0", "y0", "z0"), map(float, vertex)))
+                        seed.update(direction=axis, length=float(exact_result.values["length"]),
+                                    t0=float(fixed.get("t0", np.clip(point.emission_time_ns, *T0_LIMITS))))
+                        values, chart = seed_values_and_chart_for_fit(seed)
+                        objective = replace(
+                            exact_objective, chart=chart, emitter=exact_objective.emitter.copy(),
+                            boundary_entry_track=False, cache={}, prediction_cache={},
+                            charge_nll_cache={}, boundary_interface_diagnostics={},
+                            last_boundary_interface_error=None,
+                        )
+                        def profile_hit_time(parameters):
+                            if "t0" in fixed or exact_mode == "charge_only":
+                                return parameters
+                            return dict(profile_t0(
+                                objective, parameters, limits=T0_LIMITS,
+                                coarse_step_ns=T0_PROFILE_COARSE_STEP_NS,
+                                refine_levels=T0_PROFILE_REFINE_LEVELS,
+                                refine_factor=T0_PROFILE_REFINE_FACTOR,
+                            ).values)
+
+                        values = profile_hit_time(values)
+                        start_nll = float(objective(values))
+                        if not math.isfinite(start_nll):
+                            raise ValueError("Nonfinite seed NLL")
+                        trial = track_aligned_block_optimize(
+                            objective, values, fixed_params=fixed, sweeps=JOINT_EXACT_SWEEPS,
+                            initial_steps=EXACT_STEPS, length_limits=length_limits,
+                            full_range_limits=full_range_limits,
+                            full_cross_sweeps=JOINT_FULL_CROSS_SWEEPS,
+                        )
+                        fitted = profile_hit_time(trial.values)
+                        nll = float(objective(fitted))
+                        hit_seed_challenges["fits"][name] = dict(
+                            seed_direction=axis.tolist(), start_nll=start_nll,
+                            nll=nll if math.isfinite(nll) else None,
+                            minus_blind_nll=nll - straight_fval if math.isfinite(nll) else None,
+                            parameters={k: float(v) for k, v in fitted.items()},
+                            direction=list(map(float, chart.direction(fitted["dir_u"], fitted["dir_v"]))),
+                        )
+                    except Exception as exc:
+                        hit_seed_challenges["fits"][name] = dict(error=f"{type(exc).__name__}: {exc}")
+                scores = {"blind": straight_fval, **{k: v["nll"] for k, v in hit_seed_challenges["fits"].items()
+                                                    if v.get("nll") is not None}}
+                hit_seed_challenges["lowest_nll"] = min(scores, key=scores.get)
+            except Exception as exc:
+                hit_seed_challenges["error"] = f"{type(exc).__name__}: {exc}"
+            print("Straight-fit hit seed challengers: " + json.dumps(hit_seed_challenges), flush=True)
         coherent_result = None
         final_values = dict(straight_values)
         errors = dict(straight_errors)
@@ -20681,6 +20765,7 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
             ),
             "straight_fit_production_replay": straight_replay,
             "straight_fit_truth_challenger": truth_challenge,
+            "straight_fit_hit_seed_challengers": hit_seed_challenges,
             "straight_fit_fval": float(straight_fval),
             "straight_fit_values": dict(straight_values),
             "straight_fit_errors": dict(straight_errors),
