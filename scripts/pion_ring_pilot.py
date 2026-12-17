@@ -102,10 +102,10 @@ def fit(args):
     # Do not pass replay/truth diagnostic overrides from earlier studies.
     import os
     for key in tuple(os.environ):
-        if key.startswith("WCSIM_STRAIGHT_") or key == "WCSIM_HIT_SEED_CHALLENGERS":
+        if key.startswith(("WCSIM_STRAIGHT_", "WCSIM_HIT_SEED_")):
             del os.environ[key]
     launcher.EXTRA_DRIVER_ENV = {k: v for k, v in launcher.EXTRA_DRIVER_ENV.items()
-                                 if not k.startswith("WCSIM_STRAIGHT_") and k != "WCSIM_HIT_SEED_CHALLENGERS"}
+                                 if not k.startswith(("WCSIM_STRAIGHT_", "WCSIM_HIT_SEED_"))}
     if targets:
         launcher.EVENT_START_INDEX = targets[0]
         launcher.N_EVENTS = targets[-1] - targets[0] + 1
@@ -113,6 +113,7 @@ def fit(args):
         launcher.EXTRA_DRIVER_ENV.update(
             WCSIM_STRAIGHT_REPLAY_ENTRIES=",".join(map(str, targets)),
             WCSIM_HIT_SEED_CHALLENGERS=True,
+            WCSIM_HIT_SEED_ALL_PROMPT_ONLY=args.all_prompt_only,
         )
         print(f"Hit-seed comparison for original entries {args.hit_seeds} (skim {targets})", flush=True)
     if args.broad_seeds:
@@ -208,6 +209,7 @@ def compare_hit_seeds(args):
         raise SystemExit("Fit input does not match this pilot skim.")
     results = dict(zip(saved["source_event_index"], saved.get("results", ()), strict=True))
     rows = {int(r["event_index"]): r for r in read_csv(pilot / "event_topology.csv")}
+    paired = []
     for entry in args.entries:
         row = rows.get(entry)
         fit = results.get(int(row["licketyfit_event_index"]), {}) if row else {}
@@ -226,6 +228,7 @@ def compare_hit_seeds(args):
         blind = fit["straight_fit_values"]
         tracks = {"blind": dict(nll=fit["straight_fit_fval"], parameters=blind,
                                direction=[blind[f"c{a}"] for a in "xyz"]), **trial["fits"]}
+        metrics = {}
         print(f"{'seed':12} {'NLL':>10} {'direction error':>17} {'vertex error':>15}")
         for name, track in tracks.items():
             if track.get("nll") is None:
@@ -234,7 +237,45 @@ def compare_hit_seeds(args):
             direction = np.asarray(track["direction"])
             angle = np.rad2deg(np.arccos(np.clip(direction @ truth / np.linalg.norm(direction), -1, 1)))
             distance = np.linalg.norm(np.array([track["parameters"][f"{a}0"] for a in "xyz"]) - vertex)
+            metrics[name] = dict(nll=float(track["nll"]), direction_deg=float(angle), vertex_mm=float(distance))
             print(f"{name:12} {track['nll']:10.2f} {angle:13.1f} deg {distance:12.1f} mm")
+        if {"blind", "all_prompt"} <= metrics.keys() and all(
+            np.isfinite(list(metrics[name].values())).all() for name in ("blind", "all_prompt")
+        ):
+            pair = {"original_entry": entry}
+            for key in metrics["blind"]:
+                pair[f"blind_{key}"] = metrics["blind"][key]
+                pair[f"all_prompt_{key}"] = metrics["all_prompt"][key]
+                pair[f"delta_{key}"] = metrics["all_prompt"][key] - metrics["blind"][key]
+            paired.append(pair)
+    if args.summary:
+        report = dict(requested=len(args.entries), paired=len(paired), missing=len(args.entries)-len(paired))
+        for key in ("nll", "direction_deg", "vertex_mm"):
+            delta = [r[f"delta_{key}"] for r in paired]
+            report[key] = dict(improved=sum(d < 0 for d in delta), median_delta=float(np.median(delta)) if delta else None)
+        report["both_truth_errors_improved"] = sum(
+            r["delta_direction_deg"] < 0 and r["delta_vertex_mm"] < 0 for r in paired
+        )
+        print(json.dumps(report, indent=2))
+        (pilot / "all_prompt_summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if paired:
+            write_csv(pilot / "all_prompt_pairs.csv", paired)
+        if len(paired) != len(args.entries):
+            raise SystemExit("Incomplete paired comparison; check the per-event diagnostics above.")
+
+
+def all_prompt_pilot(args):
+    pilot = args.directory
+    rows = read_csv(pilot / "event_topology.csv")
+    entries = sorted({int(r["event_index"]) for r in rows})
+    if len(rows) != 50 or len(entries) != 50:
+        raise SystemExit("Expected the original 50-event pilot skim.")
+    filename = "hit_seed_all_prompt.dict"
+    if not args.summarize_only:
+        run(Path(__file__).name, "fit", pilot, "--hit-seeds", *entries,
+            "--all-prompt-only", "--output-name", filename)
+    compare_hit_seeds(argparse.Namespace(directory=pilot, fits=filename, entries=entries,
+                                         fit_frame=args.fit_frame, summary=True))
 
 
 def main():
@@ -246,6 +287,12 @@ def main():
     comparison.add_argument("--entries", nargs="+", type=int, default=[480, 868])
     comparison.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
     comparison.set_defaults(func=compare_hit_seeds)
+    comparison.set_defaults(summary=False)
+    all_prompt = sub.add_parser("all-prompt-pilot", help="Fit and summarize all 50 paired seed comparisons")
+    all_prompt.add_argument("directory", type=Path)
+    all_prompt.add_argument("--summarize-only", action="store_true")
+    all_prompt.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
+    all_prompt.set_defaults(func=all_prompt_pilot)
     for name, func in (("prepare", prepare), ("fit", fit), ("review", review)):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)
@@ -253,6 +300,7 @@ def main():
         if name in ("fit", "review"):
             p.add_argument("--broad-seeds", action="store_true", help="Use the broader-seed fit variant")
         if name == "fit":
+            p.add_argument("--all-prompt-only", action="store_true", help="Skip the first-ten direction fit")
             p.add_argument("--hit-seeds", type=int, nargs="+", metavar="ORIGINAL_ENTRY",
                            help="Run both hit-based challengers for these original NPZ entries")
             p.add_argument("--output-name", help="Optional new .dict filename inside the pilot directory")

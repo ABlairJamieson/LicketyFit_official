@@ -19202,7 +19202,10 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
                 vertex = point.safe_reference_mm
                 hit_seed_challenges["vertex_seed_mm"] = vertex.tolist()
                 hit_seed_challenges["prompt_pmts"] = int(len(hits))
-                for name, indices in (("first10", first), ("all_prompt", hits)):
+                trials = (("all_prompt", hits),)
+                if not _env_bool("WCSIM_HIT_SEED_ALL_PROMPT_ONLY", False):
+                    trials = (("first10", first), *trials)
+                for name, indices in trials:
                     try:
                         rays = P_LOCATIONS[indices] - vertex
                         norms = np.linalg.norm(rays, axis=1)
