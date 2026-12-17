@@ -152,7 +152,7 @@ def render(entry, maps, out, mapping_path, offset, report):
         plt.close(fig)
 
 
-def timing_diagnostic(event, labels, start, width, mode, offset):
+def timing_diagnostic(event, labels, start, width, mode, offset, trigger_index=None):
     from LicketyFit.TimeClustering import event_hit_times
 
     times, _ = event_hit_times(event, "trigger-plus" if mode == "trigger_plus" else "raw")
@@ -165,6 +165,8 @@ def timing_diagnostic(event, labels, start, width, mode, offset):
     good = np.isfinite(times) & np.isfinite(charge) & (charge > 0)
     relative = times - start
     prompt = good & (relative >= 0) & (relative < width)
+    if trigger_index is not None:
+        prompt &= np.asarray(event["digi_hit_trigger"]).reshape(-1) == trigger_index
     # Compare the earliest digit in the selected burst to the nearest truth
     # photon on that PMT, without requiring truth to be in the window.
     first, truth = {}, {}
@@ -186,14 +188,15 @@ def timing_diagnostic(event, labels, start, width, mode, offset):
     return summary, residual, groups
 
 
-def plot_timing(entry, diagnostic, width, out):
+def plot_timing(entry, diagnostic, width, out, anchor="burst"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     summary, residual, groups = diagnostic
     fig, axes = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
-    fig.suptitle(f"Original entry {entry}: photon truth relative to the digit burst")
+    reference = "trigger" if anchor == "trigger" else "digit burst"
+    fig.suptitle(f"Original entry {entry}: photon truth relative to the {reference}")
     for ax, limits in zip(axes, [(-25, 100), (-100, 10000)]):
         bins = np.linspace(*limits, 126)
         for name, values in groups.items():
@@ -201,7 +204,7 @@ def plot_timing(entry, diagnostic, width, out):
             if h.any():
                 ax.stairs(h, bins, label=name.replace("_", " "))
         ax.axvspan(0, width, alpha=.15, label="Digit prompt window")
-        ax.set(xlabel="Arrival time minus burst start (ns)", ylabel="Photons / bin", yscale="log")
+        ax.set(xlabel=f"Arrival time relative to {reference} (ns)", ylabel="Photons / bin", yscale="log")
         ax.legend(fontsize=7)
     ax = axes[2]
     if residual.size:
@@ -242,7 +245,7 @@ def composite_sources(event, keep, rank):
     return tracks, votes, totals, sorted(totals, key=order)[:5]
 
 
-def render_composite(entry, event, out, mapping_path, offset, window, rank):
+def render_composite(entry, event, out, mapping_path, offset, window, rank, anchor="burst"):
     import matplotlib.pyplot as plt
     from scripts.plot_event import _event_display, load_wcsim_to_wcte_mapping, plot_event
     from scripts.display_pion_skim import cone_rays, project_cone
@@ -254,7 +257,8 @@ def render_composite(entry, event, out, mapping_path, offset, window, rank):
         start, width, shift, clock = window
         dt = np.asarray(event["true_hit_time"], dtype=float) + shift - start
         keep = (dt >= 0) & (dt < width)
-        gate_label = f"first {width:g} ns of recorded burst"
+        gate_label = (f"first {width:g} ns after trigger" if anchor == "trigger"
+                      else f"first {width:g} ns of recorded burst")
     tracks, votes, totals, ranked = composite_sources(event, keep, rank)
     colors = dict(zip(ranked, ("cyan", "#ff8050", "#65ee60", "#f77bff", "#ffff60")))
     mapping = load_wcsim_to_wcte_mapping(mapping_path)
@@ -349,7 +353,8 @@ def main():
         with args.prompt_csv.open(newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
                 entry = int(row["event_index"])
-                if entry in args.entries and Path(row["input_file"]).resolve() == args.npz.resolve() and row["status"] == "prompt":
+                if (entry in args.entries and Path(row["input_file"]).resolve() == args.npz.resolve()
+                        and (row["status"] == "prompt" or row.get("prompt_anchor") == "trigger")):
                     if entry in windows:
                         parser.error(f"Duplicate prompt row for entry {entry}")
                     windows[entry] = row
@@ -387,16 +392,18 @@ def main():
                            windows[entry]["time_mode"])
                           if args.prompt_csv else None)
                 render_composite(entry, event, args.output_dir, args.mapping_file,
-                                 args.npz_tube_offset, window, args.rank_tracks)
+                                 args.npz_tube_offset, window, args.rank_tracks,
+                                 windows[entry].get("prompt_anchor", "burst") if args.prompt_csv else "burst")
             else:
                 print(f"Entry {entry}: missing track or photon fields for composite")
         if args.prompt_csv:
             row = windows[entry]
             diagnostic = timing_diagnostic(event, labels, float(row["prompt_start_ns"]),
-                                           width, row["time_mode"], args.truth_time_offset_ns)
+                                           width, row["time_mode"], args.truth_time_offset_ns,
+                                           int(row["prompt_trigger_index"]) if row.get("prompt_anchor") == "trigger" else None)
             result["timing"] = dict(diagnostic[0], window_ns=width,
                                     truth_time_offset_ns=args.truth_time_offset_ns)
-            plot_timing(entry, diagnostic, width, args.output_dir)
+            plot_timing(entry, diagnostic, width, args.output_dir, row.get("prompt_anchor", "burst"))
         report["entries"][entry] = result
     rendered = json.dumps(report, indent=2)
     (args.output_dir / "photon_truth_summary.json").write_text(rendered + "\n", encoding="utf-8")

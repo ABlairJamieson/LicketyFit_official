@@ -356,9 +356,60 @@ def seed_flipbook(args):
     print(out / "flipbook.html")
 
 
+def trigger_skim(args):
+    import numpy as np
+
+    rows = read_csv(args.directory / "event_topology.csv")
+    rows.sort(key=lambda r: int(r["licketyfit_event_index"]))
+    entries = [int(r["event_index"]) for r in rows]
+    sources = {r["input_file"] for r in rows}
+    if len(entries) != 50 or len(set(entries)) != 50 or len(sources) != 1:
+        raise SystemExit("Expected 50 distinct original entries from one NPZ.")
+    source = sources.pop()
+    keys = ("digi_hit_pmt", "digi_hit_charge", "digi_hit_time")
+    with np.load(source, allow_pickle=True) as archive:
+        columns = {k: archive[k][entries] for k in (*keys, "digi_hit_trigger", "trigger_time")}
+    output = {k: np.empty(50, dtype=object) for k in keys}
+    for i, row in enumerate(rows):
+        pmts, charge, dt = (np.asarray(columns[k][i]).reshape(-1) for k in keys)
+        triggers = np.asarray(columns["digi_hit_trigger"][i]).reshape(-1)
+        offsets = np.asarray(columns["trigger_time"][i], dtype=float).reshape(-1)
+        if not 0 <= args.trigger_index < len(offsets) or not np.isfinite(offsets[args.trigger_index]):
+            raise SystemExit(f"Entry {entries[i]} has no valid trigger {args.trigger_index}.")
+        if len({len(pmts), len(charge), len(dt), len(triggers)}) != 1:
+            raise SystemExit(f"Entry {entries[i]} has inconsistent digits.")
+        keep = ((triggers == args.trigger_index) & (dt >= 0) & (dt < 20)
+                & np.isfinite(charge) & (charge > 0))
+        for key, values in zip(keys, (pmts, charge, dt)):
+            output[key][i] = values[keep]
+        row.update(licketyfit_event_index=i, status="prompt" if keep.any() else "no_prompt",
+                   prompt_anchor="trigger", prompt_trigger_index=args.trigger_index,
+                   prompt_start_ns=float(offsets[args.trigger_index]), time_mode="trigger_plus",
+                   prompt_digits=int(keep.sum()), prompt_pmts=int(np.unique(pmts[keep]).size),
+                   prompt_charge=float(charge[keep].sum()))
+    out = args.directory / "trigger_20ns"
+    out.mkdir(exist_ok=False)
+    np.savez_compressed(out / "licketyfit_pi_plus.npz", **output)
+    table = out / "event_topology.csv"
+    write_csv(table, rows)
+    summary = dict(prompt_window_ns=20, prompt_anchor="trigger", trigger_index=args.trigger_index,
+                   selected=50, empty=sum(r["prompt_pmts"] == 0 for r in rows),
+                   fewer_than_10_pmts=sum(r["prompt_pmts"] < 10 for r in rows))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2), flush=True)
+    run("display_pion_photon_truth.py", source, "--entries", *entries,
+        "--prompt-csv", table, "--truth-time-offset-ns", args.truth_time_offset_ns,
+        "--composite", "--top-tracks", 5, "--output-dir", out / "photons")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    trigger = sub.add_parser("trigger-skim", help="Rebuild the same 50 events with a trigger-relative gate")
+    trigger.add_argument("directory", type=Path)
+    trigger.add_argument("--trigger-index", type=int, default=0)
+    trigger.add_argument("--truth-time-offset-ns", type=float, default=0.)
+    trigger.set_defaults(func=trigger_skim)
     flipbook = sub.add_parser("seed-flipbook", help="Compare saved blind and all-prompt cone overlays")
     flipbook.add_argument("directory", type=Path)
     flipbook.add_argument("--entries", nargs="+", type=int, help="Original entries; defaults to all 50")
