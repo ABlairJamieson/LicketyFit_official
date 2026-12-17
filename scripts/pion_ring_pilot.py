@@ -34,6 +34,10 @@ def run(script, *args):
 def prepare(args):
     import numpy as np
 
+    if args.ke_min is not None and args.ke_max is not None and args.ke_min > args.ke_max:
+        raise SystemExit("--ke-min cannot exceed --ke-max")
+    if not args.npz.is_file():
+        raise SystemExit(f"Cannot find input NPZ: {args.npz}")
     out = args.directory
     out.mkdir(parents=True, exist_ok=False)
     pool = out / "candidate_pool"
@@ -43,6 +47,11 @@ def prepare(args):
         "--export-licketyfit-input", "--output-dir", pool)
     eligible = [r for r in read_csv(pool / "event_topology.csv")
                 if r["status"] == "prompt" and 100 <= float(r["total_charge"]) < 500]
+    if args.ke_min is not None or args.ke_max is not None:
+        lo = args.ke_min if args.ke_min is not None else -np.inf
+        hi = args.ke_max if args.ke_max is not None else np.inf
+        eligible = [r for r in eligible if r.get("pion_kinetic_energy_mev")
+                    and lo <= float(r["pion_kinetic_energy_mev"]) <= hi]
     if len(eligible) < 50:
         raise SystemExit(f"Only {len(eligible)} eligible events; increase --max-events or use a larger input.")
     selected = sorted(random.Random(args.seed).sample(eligible, 50), key=lambda r: int(r["event_index"]))
@@ -53,7 +62,9 @@ def prepare(args):
         row["licketyfit_event_index"] = i
     write_csv(out / "event_topology.csv", selected)
     (out / "summary.json").write_text(json.dumps(dict(prompt_window_ns=20, eligible=len(eligible),
-                                                       selected=50, random_seed=args.seed), indent=2))
+                                                       selected=50, random_seed=args.seed,
+                                                       truth_ke_min_mev=args.ke_min,
+                                                       truth_ke_max_mev=args.ke_max), indent=2))
     print(f"Selected 50 of {len(eligible)} eligible events in {out}")
 
 
@@ -164,6 +175,8 @@ def main():
             p.add_argument("--vertex-cm", nargs=3, type=float, default=(0, 0, -125))
             p.add_argument("--max-events", type=int, default=1000)
             p.add_argument("--seed", type=int, default=42)
+            p.add_argument("--ke-min", type=float, help="Inclusive minimum true pion kinetic energy (MeV)")
+            p.add_argument("--ke-max", type=float, help="Inclusive maximum true pion kinetic energy (MeV)")
         if name == "review":
             p.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
     args = parser.parse_args()
