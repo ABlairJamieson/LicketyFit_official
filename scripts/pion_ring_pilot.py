@@ -73,6 +73,21 @@ def fit(args):
 
     out = args.directory.resolve()
     filename = "blind_broad.dict" if args.broad_seeds else "blind.dict"
+    targets = []
+    if args.hit_seeds:
+        if args.broad_seeds:
+            raise SystemExit("Use --hit-seeds without --broad-seeds for this comparison.")
+        rows = read_csv(out / "event_topology.csv")
+        indices = {int(row["event_index"]): int(row["licketyfit_event_index"]) for row in rows}
+        missing = sorted(set(args.hit_seeds) - indices.keys())
+        if missing:
+            raise SystemExit(f"Original entries not in pilot skim: {missing}")
+        targets = sorted({indices[entry] for entry in args.hit_seeds})
+        filename = "hit_seed_comparison_v2.dict"
+    if args.output_name:
+        if Path(args.output_name).name != args.output_name or not args.output_name.endswith(".dict"):
+            raise SystemExit("--output-name must be a .dict filename inside the pilot directory.")
+        filename = args.output_name
     if (out / filename).exists():
         raise SystemExit(f"{filename} already exists; preserve it before running again.")
     launcher.INPUT_FILE = str(out / "licketyfit_pi_plus.npz")
@@ -87,10 +102,19 @@ def fit(args):
     # Do not pass replay/truth diagnostic overrides from earlier studies.
     import os
     for key in tuple(os.environ):
-        if key.startswith("WCSIM_STRAIGHT_"):
+        if key.startswith("WCSIM_STRAIGHT_") or key == "WCSIM_HIT_SEED_CHALLENGERS":
             del os.environ[key]
     launcher.EXTRA_DRIVER_ENV = {k: v for k, v in launcher.EXTRA_DRIVER_ENV.items()
-                                 if not k.startswith("WCSIM_STRAIGHT_")}
+                                 if not k.startswith("WCSIM_STRAIGHT_") and k != "WCSIM_HIT_SEED_CHALLENGERS"}
+    if targets:
+        launcher.EVENT_START_INDEX = targets[0]
+        launcher.N_EVENTS = targets[-1] - targets[0] + 1
+        launcher.SAVE_DETAILED_EVENT_RESULTS = True
+        launcher.EXTRA_DRIVER_ENV.update(
+            WCSIM_STRAIGHT_REPLAY_ENTRIES=",".join(map(str, targets)),
+            WCSIM_HIT_SEED_CHALLENGERS=True,
+        )
+        print(f"Hit-seed comparison for original entries {args.hit_seeds} (skim {targets})", flush=True)
     if args.broad_seeds:
         launcher.EXTRA_DRIVER_ENV.update(
             WCTE_INCLUDE_DETECTOR_GLOBAL=True,
@@ -182,6 +206,10 @@ def main():
         p.set_defaults(func=func)
         if name in ("fit", "review"):
             p.add_argument("--broad-seeds", action="store_true", help="Use the broader-seed fit variant")
+        if name == "fit":
+            p.add_argument("--hit-seeds", type=int, nargs="+", metavar="ORIGINAL_ENTRY",
+                           help="Run both hit-based challengers for these original NPZ entries")
+            p.add_argument("--output-name", help="Optional new .dict filename inside the pilot directory")
         if name == "prepare":
             p.add_argument("--npz", required=True, type=Path)
             p.add_argument("--geofile", required=True, type=Path)
