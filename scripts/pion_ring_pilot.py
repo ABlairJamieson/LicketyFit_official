@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Prepare, fit, or review a charge-selected WCSim pion-ring pilot."""
+
+import argparse
+import csv
+import html
+import json
+from pathlib import Path
+import pickle
+import random
+import subprocess
+import sys
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def read_csv(path):
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def run(script, *args):
+    subprocess.run([sys.executable, "-u", str(HERE / script), *map(str, args)], check=True)
+
+
+def prepare(args):
+    import numpy as np
+
+    out = args.directory
+    out.mkdir(parents=True, exist_ok=False)
+    pool = out / "candidate_pool"
+    run("study_wcsim_pion_gamma.py", "--pi-plus", args.npz.resolve(),
+        "--vertex-cm", *args.vertex_cm, "--geofile", args.geofile, "--charge-max", 500,
+        "--prompt-ns", 20, "--max-events-per-file", args.max_events,
+        "--export-licketyfit-input", "--output-dir", pool)
+    eligible = [r for r in read_csv(pool / "event_topology.csv")
+                if r["status"] == "prompt" and 100 <= float(r["total_charge"]) < 500]
+    if len(eligible) < 50:
+        raise SystemExit(f"Only {len(eligible)} eligible events; increase --max-events or use a larger input.")
+    selected = sorted(random.Random(args.seed).sample(eligible, 50), key=lambda r: int(r["event_index"]))
+    indices = [int(r["licketyfit_event_index"]) for r in selected]
+    with np.load(pool / "licketyfit_pi_plus.npz", allow_pickle=True) as source:
+        np.savez_compressed(out / "licketyfit_pi_plus.npz", **{k: source[k][indices] for k in source.files})
+    for i, row in enumerate(selected):
+        row["licketyfit_event_index"] = i
+    write_csv(out / "event_topology.csv", selected)
+    (out / "summary.json").write_text(json.dumps(dict(prompt_window_ns=20, eligible=len(eligible),
+                                                       selected=50, random_seed=args.seed), indent=2))
+    print(f"Selected 50 of {len(eligible)} eligible events in {out}")
+
+
+def fit(args):
+    import run_wcsim as launcher
+
+    out = args.directory.resolve()
+    if (out / "blind.dict").exists():
+        raise SystemExit("blind.dict already exists; preserve it before running again.")
+    launcher.INPUT_FILE = str(out / "licketyfit_pi_plus.npz")
+    launcher.OUTPUT_FILE = str(out / "blind.dict")
+    launcher.EVENT_START_INDEX, launcher.N_EVENTS = 0, 50
+    launcher.FIT_PARTICLE = "pion"
+    launcher.SEEDING_MODE = "general"
+    launcher.INTERACTION_MODE = "full_length"
+    launcher.LIKELIHOOD_MODE = "charge_time"
+    launcher.USE_TRUTH_ROOT = False
+    launcher.FIXED_PARAMETERS = {}
+    # Do not pass replay/truth diagnostic overrides from earlier studies.
+    import os
+    for key in tuple(os.environ):
+        if key.startswith("WCSIM_STRAIGHT_"):
+            del os.environ[key]
+    launcher.EXTRA_DRIVER_ENV = {k: v for k, v in launcher.EXTRA_DRIVER_ENV.items()
+                                 if not k.startswith("WCSIM_STRAIGHT_")}
+    sys.argv = [str(HERE / "run_wcsim.py"), "--verbose"]
+    launcher.main()
+
+
+def review(args):
+    import numpy as np
+    from analyze_wcsim_postfit import join_results, plot
+    from display_pion_skim import WCTE_Y_OFFSET_MM
+
+    out = args.directory
+    with (out / "blind.dict").open("rb") as handle:
+        fits = pickle.load(handle)
+    if Path(fits["metadata"]["input_file"]).resolve() != (out / "licketyfit_pi_plus.npz").resolve():
+        raise SystemExit("Fit input does not match this pilot skim.")
+    rows = join_results(fits, read_csv(out / "event_topology.csv"), charge_max=500, skim_sample="pi+")
+    rows.sort(key=lambda r: int(r["fit_input_event_index"]))
+    if [int(r["fit_input_event_index"]) for r in rows] != list(range(50)):
+        raise SystemExit("Expected completed results for all 50 skim entries.")
+    for r in rows:
+        r.update(direction_error_deg="", vertex_error_mm="")
+        if not r["fit_accepted"]:
+            continue
+        try:
+            vertex = 10 * np.array([float(r[f"truth_vertex_{a}_cm"]) for a in "xyz"])
+            if args.fit_frame == "wcte":
+                vertex[1] += WCTE_Y_OFFSET_MM
+            fv = np.array([float(r[f"fit_{a}"]) for a in "xyz"])
+            direction = np.array([float(r[f"fit_c{a}"]) for a in "xyz"])
+            z = float(r["truth_direction_z"])
+            phi = np.deg2rad(float(r["truth_phi_deg"]))
+        except (KeyError, ValueError, TypeError):
+            continue
+        transverse = np.sqrt(max(0, 1 - z*z))
+        truth = np.array([transverse*np.cos(phi), transverse*np.sin(phi), z])
+        if np.isfinite([*vertex, *fv]).all():
+            r["vertex_error_mm"] = float(np.linalg.norm(fv - vertex))
+        norm = np.linalg.norm(direction)
+        if np.isfinite(norm) and norm > 0 and np.isfinite(truth).all():
+            r["direction_error_deg"] = float(np.rad2deg(np.arccos(np.clip(direction @ truth / norm, -1, 1))))
+    table = out / "postfit_events.csv"
+    write_csv(table, rows)
+    plot(rows, out)
+    summary = dict(events=len(rows), accepted=sum(r["fit_accepted"] for r in rows))
+    for key in ("vertex_error_mm", "direction_error_deg"):
+        values = [r[key] for r in rows if r[key] != ""]
+        summary[key] = dict(n=len(values), median=float(np.median(values)) if values else None,
+                            p68=float(np.percentile(values, 68)) if values else None)
+    (out / "fit_summary.json").write_text(json.dumps(summary, indent=2))
+    run("display_pion_skim.py", out / "licketyfit_pi_plus.npz", table,
+        "--skim-entry", *range(50), "--cone-overlay", "--fit-frame", args.fit_frame,
+        "--output-dir", out / "displays")
+    pages = []
+    for i, r in enumerate(rows):
+        status = "accepted" if r["fit_accepted"] else "rejected"
+        caption = (f"{i+1}/50 | original entry {r['event_index']} | {float(r['total_charge']):.1f} PE | "
+                   f"{status} | direction error: {r['direction_error_deg'] or '—'} deg | "
+                   f"vertex error: {r['vertex_error_mm'] or '—'} mm")
+        pages.append(f'<section hidden><h2>{html.escape(caption)}</h2>'
+                     f'<img loading="lazy" src="displays/pion_skim_{i:04d}_wcte_cones.png" alt="WCTE cone display"></section>')
+    (out / "flipbook.html").write_text(
+        '<!doctype html><meta charset="utf-8"><title>WCTE pion pilot</title>'
+        '<style>body{background:#141414;color:#eee;font:16px system-ui;text-align:center}'
+        'img{max-width:95vw;max-height:82vh;object-fit:contain}h2{font-size:1rem}</style>'
+        '<h1>20 ns charged-pion pilot</h1><button onclick="show(i-1)">Previous</button> '
+        '<button onclick="show(i+1)">Next</button>' + "".join(pages) +
+        '<script>let i=0,p=[...document.querySelectorAll("section")];'
+        'function show(j){p[i].hidden=true;i=Math.max(0,Math.min(p.length-1,j));p[i].hidden=false}'
+        'onkeydown=e=>{if(e.key==="ArrowLeft")show(i-1);if(e.key==="ArrowRight")show(i+1)};show(0)</script>',
+        encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, func in (("prepare", prepare), ("fit", fit), ("review", review)):
+        p = sub.add_parser(name)
+        p.add_argument("directory", type=Path)
+        p.set_defaults(func=func)
+        if name == "prepare":
+            p.add_argument("--npz", required=True, type=Path)
+            p.add_argument("--geofile", required=True, type=Path)
+            p.add_argument("--vertex-cm", nargs=3, type=float, default=(0, 0, -125))
+            p.add_argument("--max-events", type=int, default=1000)
+            p.add_argument("--seed", type=int, default=42)
+        if name == "review":
+            p.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -19105,9 +19105,14 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
 
             truth_challenge = dict(skim_entry=straight_replay_entry)
             try:
-                if FIT_MODE != "full_length" or chosen_start_hypothesis != "internal_start":
-                    raise ValueError("Truth challenger requires an internal-start full_length fit")
-                fixed = _optimizer_fixed_params(chosen_start_hypothesis)
+                if FIT_MODE != "full_length" or BOUNDARY_CLIPPED_TRACK:
+                    raise ValueError("Truth challenger requires full_length with an internal-start hypothesis available")
+                # The blind winner can be a boundary-entry track. Truth supplies
+                # an interior vertex, so compare the two start hypotheses using
+                # the same hit data and scoring terms, not the same constraint.
+                truth_challenge.update(blind_start_hypothesis=chosen_start_hypothesis,
+                                       truth_start_hypothesis="internal_start")
+                fixed = _optimizer_fixed_params("internal_start")
                 if set(fixed) & {"x0", "y0", "z0", "dir_u", "dir_v", "direction", "length"} or FIXED_DIRECTION is not None:
                     raise ValueError("Truth challenger requires a free vertex, direction and length")
                 topology = Path(truth_csv).resolve()
@@ -19132,6 +19137,7 @@ elif _UNIFIED_DATA_SOURCE == "wcsim" and _UNIFIED_FIT_MODE == "cosmic":
                 values, chart = seed_values_and_chart_for_fit(seed)
                 objective = replace(
                     exact_objective, chart=chart, emitter=exact_objective.emitter.copy(),
+                    boundary_entry_track=False,
                     cache={}, prediction_cache={}, charge_nll_cache={},
                     boundary_interface_diagnostics={}, last_boundary_interface_error=None,
                 )
