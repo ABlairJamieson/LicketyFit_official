@@ -197,9 +197,55 @@ def review(args):
     print(json.dumps(summary, indent=2))
 
 
+def compare_hit_seeds(args):
+    import numpy as np
+    from display_pion_skim import WCTE_Y_OFFSET_MM
+
+    pilot = args.directory
+    with (pilot / args.fits).open("rb") as handle:
+        saved = pickle.load(handle)
+    if Path(saved["metadata"]["input_file"]).resolve() != (pilot / "licketyfit_pi_plus.npz").resolve():
+        raise SystemExit("Fit input does not match this pilot skim.")
+    results = dict(zip(saved["source_event_index"], saved.get("results", ()), strict=True))
+    rows = {int(r["event_index"]): r for r in read_csv(pilot / "event_topology.csv")}
+    for entry in args.entries:
+        row = rows.get(entry)
+        fit = results.get(int(row["licketyfit_event_index"]), {}) if row else {}
+        trial = fit.get("straight_fit_hit_seed_challengers") or {}
+        print(f"\nOriginal entry {entry}")
+        if not trial or trial.get("error"):
+            print(trial.get("error", "No saved comparison for this entry"))
+            continue
+        vertex = 10 * np.array([float(row[f"truth_vertex_{a}_cm"]) for a in "xyz"])
+        if args.fit_frame == "wcte":
+            vertex[1] += WCTE_Y_OFFSET_MM
+        z = float(row["truth_direction_z"])
+        phi = np.deg2rad(float(row["truth_phi_deg"]))
+        r = np.sqrt(max(0., 1. - z*z))
+        truth = np.array([r*np.cos(phi), r*np.sin(phi), z])
+        blind = fit["straight_fit_values"]
+        tracks = {"blind": dict(nll=fit["straight_fit_fval"], parameters=blind,
+                               direction=[blind[f"c{a}"] for a in "xyz"]), **trial["fits"]}
+        print(f"{'seed':12} {'NLL':>10} {'direction error':>17} {'vertex error':>15}")
+        for name, track in tracks.items():
+            if track.get("nll") is None:
+                print(f"{name:12} {track.get('error', 'No finite score')}")
+                continue
+            direction = np.asarray(track["direction"])
+            angle = np.rad2deg(np.arccos(np.clip(direction @ truth / np.linalg.norm(direction), -1, 1)))
+            distance = np.linalg.norm(np.array([track["parameters"][f"{a}0"] for a in "xyz"]) - vertex)
+            print(f"{name:12} {track['nll']:10.2f} {angle:13.1f} deg {distance:12.1f} mm")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    comparison = sub.add_parser("compare-hit-seeds", help="Compare saved straight fits against truth")
+    comparison.add_argument("directory", type=Path)
+    comparison.add_argument("--fits", default="hit_seed_comparison_v2.dict", help="Trusted saved fit dictionary")
+    comparison.add_argument("--entries", nargs="+", type=int, default=[480, 868])
+    comparison.add_argument("--fit-frame", choices=("wcte", "wcsim"), default="wcte")
+    comparison.set_defaults(func=compare_hit_seeds)
     for name, func in (("prepare", prepare), ("fit", fit), ("review", review)):
         p = sub.add_parser(name)
         p.add_argument("directory", type=Path)
