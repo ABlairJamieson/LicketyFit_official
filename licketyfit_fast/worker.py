@@ -161,12 +161,15 @@ def main():
                 except (Exception, FitBudgetExceeded):
                     warmup_errors.append(dict(index=index, error=traceback.format_exc()))
                 gc.collect()
-            if gc.get_freeze_count():
-                raise RuntimeError("Worker entered with already frozen garbage collector")
-            gc.freeze()
-            frozen = True
+            # Do not disturb an existing permanent generation. Freezing is
+            # a worker performance optimization, not needed for fit correctness.
+            preexisting_frozen_objects = gc.get_freeze_count()
+            if not preexisting_frozen_objects:
+                gc.freeze()
+                frozen = True
             receipt.update(
-                setup_and_warmup_cpu_s=time.process_time() - started, warmup_indices=warmup, warmup_errors=warmup_errors
+                setup_and_warmup_cpu_s=time.process_time() - started, warmup_indices=warmup,
+                warmup_errors=warmup_errors, preexisting_frozen_objects=preexisting_frozen_objects,
             )
             for index in indices:
                 path = out / f"{index:05d}.json"

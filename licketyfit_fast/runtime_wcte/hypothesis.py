@@ -48,7 +48,7 @@ def prediction_at(evaluator, state, size, *, required_visible=None):
         return None
     return value
 
-def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
+def fit(fitter, charge, times, bounds, options, *, uncertainties=False, track_seed=None):
     cpu, wall = time.process_time(), time.perf_counter()
     optics = fitter.optics
     material = optics.material
@@ -67,6 +67,8 @@ def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
     if direction is not None:
         direction = np.array(direction) / max(map(abs, direction))
     if options.cosmic:
+        if track_seed is not None:
+            raise ValueError("External seeds are not supported by the cosmic fit")
         from .cosmic_fit import fit as fit_cosmic
 
         return fit_cosmic(
@@ -95,7 +97,14 @@ def fit(fitter, charge, times, bounds, options, *, uncertainties=False):
     elif 7 in fixed:
         ranges = np.unique(np.maximum(ranges, fixed[7]))
     seen = set()
-    for vertex, axis, clock in poses(optics.layout, response, beam=options.seeding == "beam", timing=timing):
+    if track_seed is not None and (fixed or absorption):
+        raise ValueError("External seed requires a free full-length fit")
+    starts = ([(track_seed["vertex"], track_seed["direction"], track_seed["t0"])]
+              if track_seed is not None else
+              poses(optics.layout, response, beam=options.seeding == "beam", timing=timing))
+    if track_seed is not None:
+        ranges = [float(track_seed["range"])]
+    for vertex, axis, clock in starts:
         chart = TangentDirectionChart.from_direction(axis if direction is None else direction)
         evaluator = CurvedEvaluator(
             optics, response, chart, fitter.derivatives, range_limits=limits, time_limits=fitter.time_limits,

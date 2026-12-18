@@ -60,6 +60,8 @@ def main():
     )
     wcte_yield_flags(parser, no_yield=not ABSOLUTE_YIELD)
     wcte_efficiency_flag(parser, default=ENABLE_MPMT_EFFICIENCY)
+    parser.add_argument("--particle", choices=("muon", "pion", "kaon", "proton"),
+                        default=FIT_PARTICLE, help="Track hypothesis; does not use simulation truth")
     parser.add_argument(
         "--cds", action=BooleanOptionalAction, default=CDS, help="Match WCSim: --cds uses 97 modules, --no-cds uses 106"
     )
@@ -85,7 +87,7 @@ def main():
 
     try:
         options = FitOptions(
-            FIT_PARTICLE, SEEDING_MODE, INTERACTION_MODE, LIKELIHOOD_MODE, FIXED_PARAMETERS,
+            args.particle, SEEDING_MODE, INTERACTION_MODE, LIKELIHOOD_MODE, FIXED_PARAMETERS,
             Processes(
                 ENABLE_DELTA_ELECTRONS, ENABLE_MCS, ENABLE_REFLECTION, ENABLE_PHOTON_SCATTERING, ENABLE_MICHEL_ELECTRONS
             ), cosmic=args.cosmic
